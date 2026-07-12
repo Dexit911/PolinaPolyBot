@@ -49,6 +49,7 @@ from strategies.base import BaseStrategy
 from strategies.types import Outcome
 from trading.execution import TradeExecutor
 from trading.outcome_catalog import OutcomeCatalog
+from trading.outcome_catalog.ui_snapshot import save_outcome_catalog_snapshot
 from trading.session_rules import check_session_rules
 from trading.session_state import SessionState
 
@@ -136,7 +137,7 @@ async def initialize_market_state(
             )
             for resolved_start_ts, resolved_outcome, resolved_source in resolved_entries:
                 log_outcome_event(
-                    f"Outcome computed: {resolved_outcome.value.upper()} for "
+                    f"Catalog: outcome computed: {resolved_outcome.value.upper()} for "
                     f"window ending "
                     f"{et_iso_from_seconds(resolved_start_ts + config.window_seconds)}",
                     event="outcome_computed",
@@ -372,6 +373,11 @@ async def run_market_session(
             count=len(catalog_entries),
         )
 
+        # UI-only, separate from the log line above -- see trading/
+        # outcome_catalog/ui_snapshot.py for why this needs its own file
+        # rather than the Run tab parsing the log text.
+        save_outcome_catalog_snapshot(catalog_entries, window_seconds=config.window_seconds)
+
     session_state = SessionState(market_slug=live_state.market_slug)
 
     log_trade_event(
@@ -397,6 +403,14 @@ async def run_market_session(
     try:
         missing_data_reported = False
         last_session_block_reason: str | None = None
+        # (status, reason) of the last heartbeat actually logged -- a
+        # strategy that only acts once per session (e.g. CandleStreak,
+        # which reads market_history once at session start) otherwise
+        # logs the exact same "nothing to do" line every evaluate_every_
+        # seconds for the rest of the window. Same dedup idiom already
+        # used for session_blocked/waiting_for_data above: skip logging
+        # when nothing has actually changed since the last line.
+        last_heartbeat_log_key: tuple[str, str] | None = None
 
         # 4. Run heartbeat pulses until the market ends.
         while True:
@@ -456,19 +470,22 @@ async def run_market_session(
                     missing_data_reported = True
             else:
                 missing_data_reported = False
-                snapshot = heartbeat_result.snapshot
-                has_price_difference = snapshot is not None and snapshot.has_price_difference
-                log_trade_event(
-                    _format_heartbeat_result(heartbeat_result),
-                    event="heartbeat",
-                    status=heartbeat_result.status.value,
-                    reason=heartbeat_result.reason,
-                    price_difference=(
-                        str(snapshot.price_difference) if has_price_difference else None
-                    ),
-                    price_to_beat=str(snapshot.price_to_beat) if snapshot else None,
-                    trade_count=session_state.trade_count,
-                )
+                heartbeat_log_key = (heartbeat_result.status.value, heartbeat_result.reason)
+                if heartbeat_log_key != last_heartbeat_log_key:
+                    snapshot = heartbeat_result.snapshot
+                    has_price_difference = snapshot is not None and snapshot.has_price_difference
+                    log_trade_event(
+                        _format_heartbeat_result(heartbeat_result),
+                        event="heartbeat",
+                        status=heartbeat_result.status.value,
+                        reason=heartbeat_result.reason,
+                        price_difference=(
+                            str(snapshot.price_difference) if has_price_difference else None
+                        ),
+                        price_to_beat=str(snapshot.price_to_beat) if snapshot else None,
+                        trade_count=session_state.trade_count,
+                    )
+                    last_heartbeat_log_key = heartbeat_log_key
 
             await _execute_trade_signal(
                 result=heartbeat_result,

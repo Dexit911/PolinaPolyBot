@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import queue
 import tkinter as tk
+from datetime import datetime
 from tkinter import messagebox, ttk
+from zoneinfo import ZoneInfo
 
 from auth.credentials import load_credentials
 from bot.heartbeat import strategy_requires_boundary_prep
@@ -17,12 +19,26 @@ from configs.market_config import DEFAULT_MARKET_KEY, MARKET_CONFIGS, get_market
 from configs.strategy_config import DEFAULT_STRATEGY_KEY
 from configs.timeframe_config import get_timeframe_config
 from strategies.registry import STRATEGY_CLASSES
+from strategies.types import Outcome
+from trading.outcome_catalog.ui_snapshot import load_outcome_catalog_snapshot
 from ui.bot_process import BotProcess
 from ui.i18n import t
 from ui.log_translate import translate_log_line
 
 _POLL_INTERVAL_MS = 100
 _MAX_LOG_LINES = 2000
+_OUTCOME_STRIP_LIMIT = 10
+_EASTERN = ZoneInfo("America/New_York")
+_OUTCOME_COLORS = {
+    Outcome.UP: "#1e8449",
+    Outcome.DOWN: "#c0392b",
+    Outcome.NONE: "#888888",
+}
+_OUTCOME_GLYPHS = {
+    Outcome.UP: "▲",
+    Outcome.DOWN: "▼",
+    Outcome.NONE: "?",
+}
 
 
 class RunTab(ttk.Frame):
@@ -63,6 +79,11 @@ class RunTab(ttk.Frame):
             row=1, column=0, columnspan=5, sticky="w", padx=6, pady=(0, 6)
         )
         self._on_market_changed()
+
+        self._outcome_strip = ttk.Frame(top)
+        self._outcome_strip.grid(row=2, column=0, columnspan=5, sticky="w", padx=6, pady=(0, 6))
+        self._outcome_cells: list[ttk.Frame] = []
+        self._refresh_outcome_strip()
 
         advanced = ttk.LabelFrame(self, text=t("Advanced (blank = main.py default)"))
         advanced.grid(row=1, column=0, sticky="w", pady=(8, 4))
@@ -267,7 +288,13 @@ class RunTab(ttk.Frame):
     def _append_log_lines(self, lines: list[str]) -> None:
         translate = self._translate_logs_var.get()
         self._log_text.configure(state="normal")
+        catalog_line_seen = False
         for line in lines:
+            # Checked on the raw (untranslated) line on purpose -- the
+            # "Translate logs" checkbox can replace this exact substring,
+            # and the strip should refresh regardless of that toggle.
+            if "Catalog:" in line or "Catalog going into" in line:
+                catalog_line_seen = True
             shown = translate_log_line(line) if translate else line
             self._log_text.insert("end", shown + "\n")
 
@@ -278,3 +305,32 @@ class RunTab(ttk.Frame):
         if self._autoscroll_var.get():
             self._log_text.see("end")
         self._log_text.configure(state="disabled")
+
+        if catalog_line_seen:
+            self._refresh_outcome_strip()
+
+    def _refresh_outcome_strip(self) -> None:
+        """Compact visual strip: the last _OUTCOME_STRIP_LIMIT catalog
+        entries as colored up/down glyphs with a short (time-only, ET)
+        timestamp -- see trading/outcome_catalog/ui_snapshot.py for why
+        this reads a small dedicated file instead of the log panel's
+        own (possibly-translated) text.
+        """
+        for cell in self._outcome_cells:
+            cell.destroy()
+        self._outcome_cells = []
+
+        entries = load_outcome_catalog_snapshot()
+        for end_ts, outcome in entries:
+            cell = ttk.Frame(self._outcome_strip)
+            cell.pack(side="left", padx=4)
+            glyph_label = tk.Label(
+                cell,
+                text=_OUTCOME_GLYPHS[outcome],
+                fg=_OUTCOME_COLORS[outcome],
+                font=("Segoe UI", 16, "bold"),
+            )
+            glyph_label.pack()
+            time_text = datetime.fromtimestamp(end_ts, tz=_EASTERN).strftime("%H:%M")
+            ttk.Label(cell, text=time_text, foreground="#555555").pack()
+            self._outcome_cells.append(cell)

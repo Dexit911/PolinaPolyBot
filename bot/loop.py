@@ -148,7 +148,7 @@ async def run_bot_loop(
                     )
                     for backfilled_start_ts, backfilled_outcome in backfilled_entries:
                         log_outcome_event(
-                            f"Outcome computed: {backfilled_outcome.value.upper()} "
+                            f"Catalog: outcome computed: {backfilled_outcome.value.upper()} "
                             f"for window ending "
                             f"{et_iso_from_seconds(backfilled_start_ts + config.window_seconds)}",
                             event="outcome_computed",
@@ -174,7 +174,8 @@ async def run_bot_loop(
                         else "(empty)"
                     )
                     log_outcome_event(
-                        f"Gamma backfill complete for {market_key}: {backfill_text}",
+                        f"Catalog: startup Gamma backfill complete for {market_key}: "
+                        f"{backfill_text}",
                         event="catalog_backfilled",
                         market_key=market_key,
                         count=len(backfilled_entries),

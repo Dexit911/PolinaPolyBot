@@ -56,8 +56,18 @@ async def retry_pending_resolutions(
 
         resolved = await resolve_session_outcome(market_slug=market_slug)
         if resolved is None:
+            # Wording is deliberate: this is the stats ledger/real-money
+            # confirmation path (trading/trade_history.py, the Stats
+            # tab), not trading/outcome_catalog/ -- that resolves
+            # instantly via its own RTDS pairing and never waits on
+            # Gamma at all (see its own "Outcome computed" log lines in
+            # logs/outcomes.log). Easy to conflate the two when reading
+            # logs/trades.log, since both mention "resolved" -- spelling
+            # out "stats ledger" here is cheaper than re-explaining the
+            # distinction every time it comes up.
             log_trade_event(
-                f"{market_slug} still not resolved by Gamma yet",
+                f"Stats ledger: {market_slug} still awaiting Gamma confirmation "
+                "(not the outcome catalog, which already resolved this via RTDS)",
                 event="pending_still_unresolved",
                 market_slug=market_slug,
             )
@@ -65,7 +75,7 @@ async def retry_pending_resolutions(
 
         update_resolved_outcome(trade_history, market_slug, resolved)
         log_trade_event(
-            f"{market_slug} resolved to {resolved.value.upper()}",
+            f"Stats ledger: {market_slug} confirmed {resolved.value.upper()} by Gamma",
             event="pending_resolved",
             market_slug=market_slug,
             resolved_outcome=resolved.value,

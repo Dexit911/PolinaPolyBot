@@ -64,7 +64,8 @@ async def _resolve_with_retry(slug: str, *, retry_poll_seconds: float) -> Outcom
             return outcome
         attempt += 1
         log_outcome_event(
-            f"{slug} not resolved by Gamma yet, retrying (attempt {attempt})",
+            f"Catalog: startup backfill, {slug} not resolved by Gamma yet, "
+            f"retrying (attempt {attempt})",
             event="backfill_waiting",
             market_slug=slug,
             attempt=attempt,

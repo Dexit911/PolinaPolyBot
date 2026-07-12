@@ -43,7 +43,7 @@ MARKET_CONFIGS: dict[str, MarketConfig] = {
         key="btc-15m",
         symbol="BTC",
         rtds_symbol="btc/usd",
-        timeframe_key="15m",
+        timeframe_key="15m" ,
         slug_template="btc-updown-15m-{start_ts}",
         price_variant="fifteen",
     ),
