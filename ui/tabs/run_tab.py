@@ -14,8 +14,9 @@ from tkinter import messagebox, ttk
 from auth.credentials import load_credentials
 from bot.heartbeat import strategy_requires_boundary_prep
 from configs.market_config import DEFAULT_MARKET_KEY, MARKET_CONFIGS, get_market_config
+from configs.strategy_config import DEFAULT_STRATEGY_KEY
 from configs.timeframe_config import get_timeframe_config
-from strategies.polina import PolinaStrategy
+from strategies.registry import STRATEGY_CLASSES
 from ui.bot_process import BotProcess
 from ui.i18n import t
 from ui.log_translate import translate_log_line
@@ -44,14 +45,22 @@ class RunTab(ttk.Frame):
         self._market.grid(row=0, column=1, sticky="w", padx=6, pady=3)
         self._market.bind("<<ComboboxSelected>>", self._on_market_changed)
 
+        ttk.Label(top, text=t("Strategy")).grid(row=0, column=2, sticky="w", padx=6, pady=3)
+        self._strategy = ttk.Combobox(
+            top, values=sorted(STRATEGY_CLASSES), width=14, state="readonly"
+        )
+        self._strategy.set(DEFAULT_STRATEGY_KEY)
+        self._strategy.grid(row=0, column=3, sticky="w", padx=6, pady=3)
+        self._strategy.bind("<<ComboboxSelected>>", self._on_market_changed)
+
         self._live_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(top, text=t("Live trading (real orders)"), variable=self._live_var).grid(
-            row=0, column=2, sticky="w", padx=12, pady=3
+            row=0, column=4, sticky="w", padx=12, pady=3
         )
 
         self._timeframe_info_var = tk.StringVar(value="")
         ttk.Label(top, textvariable=self._timeframe_info_var, foreground="#555555").grid(
-            row=1, column=0, columnspan=3, sticky="w", padx=6, pady=(0, 6)
+            row=1, column=0, columnspan=5, sticky="w", padx=6, pady=(0, 6)
         )
         self._on_market_changed()
 
@@ -116,13 +125,20 @@ class RunTab(ttk.Frame):
         return entry
 
     def _on_market_changed(self, _event: object = None) -> None:
-        """Show the picked market's resolved timeframe as read-only info.
+        """Show the picked market+strategy's resolved boundary behavior as
+        read-only info.
 
         Read-only on purpose -- editing configs/timeframe_config.py isn't
         exposed in this UI, since a timeframe is shared across markets
         (btc-15m and eth-15m both use "15m"), so a GUI edit here would have
         cross-market blast radius. This just answers "what am I about to
-        run with" before you hit Start.
+        run with" before you hit Start. Bound to both the Market and
+        Strategy comboboxes -- whether a session waits for a clean
+        boundary is decided by (not timeframe.allow_join_active_session)
+        OR the *selected* strategy's own declared feeds (see bot/
+        heartbeat.py::strategy_requires_boundary_prep and bot/session.py::
+        initialize_market_state()'s require_boundary_prep), so both
+        pickers can change the answer.
         """
         market_key = self._market.get()
         try:
@@ -133,16 +149,10 @@ class RunTab(ttk.Frame):
             return
 
         windows_text = ", ".join(f"{w.start}-{w.end}" for w in timeframe.active_windows)
-        # main.py always runs PolinaStrategy (no --strategy flag exists), and
-        # whether a session waits for a clean boundary is now decided by
-        # (not timeframe.allow_join_active_session) OR the active strategy's
-        # own declared feeds (see bot/heartbeat.py::
-        # strategy_requires_boundary_prep and bot/session.py::
-        # initialize_market_state()'s require_boundary_prep) -- checking
-        # timeframe.allow_join_active_session alone would be wrong here now.
+        strategy_class = STRATEGY_CLASSES[self._strategy.get() or DEFAULT_STRATEGY_KEY]
         must_prepare = (
             not timeframe.allow_join_active_session
-            or strategy_requires_boundary_prep(PolinaStrategy)
+            or strategy_requires_boundary_prep(strategy_class)
         )
         join_text = (
             t("waits for the next window boundary")
@@ -171,6 +181,7 @@ class RunTab(ttk.Frame):
     def _build_argv(self) -> list[str] | None:
         argv = [
             "--market", self._market.get() or DEFAULT_MARKET_KEY,
+            "--strategy", self._strategy.get() or DEFAULT_STRATEGY_KEY,
         ]
 
         for flag, entry, name in (

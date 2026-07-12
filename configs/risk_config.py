@@ -11,8 +11,8 @@ from decimal import Decimal
 from trading.risk_rules import RiskSettings
 
 DEFAULT_RISK_SETTINGS = RiskSettings(
-    enabled=False,
-    min_wallet_balance_usd=Decimal("10"),
-    max_wallet_balance_usd=Decimal("30"),
-    max_consecutive_losses=1,
+    enabled=True,
+    min_wallet_balance_usd=None,
+    max_wallet_balance_usd=None,
+    max_consecutive_losses=None,
 )

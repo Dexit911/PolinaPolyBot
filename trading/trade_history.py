@@ -127,8 +127,14 @@ class TradeHistory:
 
     @property
     def win_rate(self) -> Decimal | None:
-        traded = self.trades_placed
-        return None if traded == 0 else Decimal(self.win_count) / Decimal(traded)
+        """Wins / (wins + losses) -- deliberately not wins / trades_placed:
+        a trade still awaiting Gamma confirmation (won is None, see
+        trading/pending_resolution.py) is neither a win nor a loss yet,
+        and counting it in the denominator would silently dilute the
+        rate with something that hasn't resolved at all.
+        """
+        resolved = self.win_count + self.loss_count
+        return None if resolved == 0 else Decimal(self.win_count) / Decimal(resolved)
 
     @property
     def total_pnl_usd(self) -> Decimal:

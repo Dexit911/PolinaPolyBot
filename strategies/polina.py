@@ -104,7 +104,6 @@ class PolinaStrategy(BaseStrategy):
             LiveFeed.CURRENT_PRICE,
             LiveFeed.UP_BEST_ASK,
             LiveFeed.DOWN_BEST_ASK,
-            LiveFeed.MARKET_HISTORY
         }
     )
 

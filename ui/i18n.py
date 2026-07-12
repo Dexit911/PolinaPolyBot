@@ -207,6 +207,7 @@ RU: dict[str, str] = {
     "P&L (USD)": "P&L (USD)",
     "WIN": "ПОБЕДА",
     "LOSS": "ПОРАЖЕНИЕ",
+    "PENDING": "ОЖИДАНИЕ",
     "n/a": "н/д",
     "Sessions seen: {sessions}    Trades placed: {trades}\n"
     "Wins: {wins}    Losses: {losses}    Win rate: {win_rate}\n"

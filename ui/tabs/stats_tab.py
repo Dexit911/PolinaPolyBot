@@ -105,7 +105,15 @@ class StatsTab(ttk.Frame):
             time_text = datetime.fromtimestamp(record.resolved_at_ms / 1000).strftime(
                 "%Y-%m-%d %H:%M:%S"
             )
-            result_text = t("WIN") if record.won else t("LOSS")
+            # record.won is None while Gamma hasn't confirmed the real
+            # outcome yet (see trading/pending_resolution.py) -- that's
+            # neither a win nor a loss, and treating it as falsy here
+            # used to show "LOSS" for a trade that hadn't resolved at
+            # all, with a blank P&L column right next to it.
+            if record.won is None:
+                result_text = t("PENDING")
+            else:
+                result_text = t("WIN") if record.won else t("LOSS")
             self._tree.insert(
                 "",
                 "end",
