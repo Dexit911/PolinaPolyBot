@@ -218,8 +218,11 @@ class TimeframeTab(ttk.Frame):
         self._tree.heading("used_by", text=t("Used by markets"))
         self._tree.column("#0", width=60)
         self._tree.column("window", width=70)
-        self._tree.column("windows", width=170)
-        self._tree.column("used_by", width=150)
+        self._tree.column("windows", width=130)
+        # Wide enough for every timeframe's current worst case (15m: 7
+        # markets, "bnb-15m, btc-15m, doge-15m, eth-15m, hype-15m,
+        # sol-15m, xrp-15m" -- 63 characters) without truncating.
+        self._tree.column("used_by", width=420)
         self._tree.grid(row=1, column=0, columnspan=3, sticky="nsew", padx=6, pady=3)
 
         button_row = ttk.Frame(self)

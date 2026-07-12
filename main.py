@@ -75,8 +75,8 @@ def build_executor(*, live: bool) -> TradeExecutor:
 
 async def main() -> None:
     """Parse CLI options, build dependencies, and start the bot loop."""
-    configure_logging()
     args = parse_args()
+    configure_logging(strategy_key=args.strategy)
 
     # Must happen before anything touches trade_history -- see
     # bot/process_lock.py for why a second concurrent instance is

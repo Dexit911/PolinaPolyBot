@@ -4,11 +4,14 @@ Two independent logger trees:
     - Developer log (the root logger, used via logging.getLogger(__name__)
       in each module): connection/reconnect/retry detail. Goes to
       logs/debug.log (everything, DEBUG+) and the console (WARNING+ only).
-    - Trade log (name TRADE_LOGGER_NAME, "polina.trade"): the curated events
-      a person watching the bot trade actually cares about -- session
-      start, heartbeat status, anchor prices, trade execution. Goes to
-      logs/trades.log and the console, both at INFO+. Does not propagate to
-      the root logger, so nothing is double-printed.
+    - Trade log (name TRADE_LOGGER_NAME, "<strategy_key>.trade" -- e.g.
+      "polina.trade" or "candle_streak.trade", matching whichever
+      strategy configure_logging()'s strategy_key argument names, see
+      main.py): the curated events a person watching the bot trade
+      actually cares about -- session start, heartbeat status, anchor
+      prices, trade execution. Goes to logs/trades.log and the console,
+      both at INFO+. Does not propagate to the root logger, so nothing
+      is double-printed.
 
 GUI readiness:
     A future UI (e.g. a Tkinter settings/status screen) can subscribe to
@@ -32,7 +35,8 @@ GUI readiness:
         strategy_state       -- reason (a strategy's own on_session_resolved()
                                  note about its cross-session state, if any)
 
-Third logger tree, diagnostics (name DIAGNOSTICS_LOGGER_NAME, "polina.diagnostics"):
+Third logger tree, diagnostics (name DIAGNOSTICS_LOGGER_NAME,
+"<strategy_key>.diagnostics"):
     observational data only, never read by trading logic. Goes to
     logs/diagnostics.log (file only -- no console handler, since it ticks
     every heartbeat and would drown out the trade log). Currently used by
@@ -44,7 +48,8 @@ Third logger tree, diagnostics (name DIAGNOSTICS_LOGGER_NAME, "polina.diagnostic
                             current_price_difference, up_best_ask,
                             down_best_ask, elapsed_ms
 
-Fourth logger tree, outcomes (name OUTCOME_LOGGER_NAME, "polina.outcomes"):
+Fourth logger tree, outcomes (name OUTCOME_LOGGER_NAME,
+"<strategy_key>.outcomes"):
     everything about trading/outcome_catalog/catalog.py's self-computed history,
     kept separate from the trade log so watching what the catalog itself
     is doing doesn't mean filtering it out of ordinary session/heartbeat
@@ -78,6 +83,11 @@ import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+# Defaults, overwritten by configure_logging()'s strategy_key argument --
+# kept as plain module globals (not a class/singleton) since log_trade_
+# event() etc. below look these up by name at call time, so reassigning
+# them here takes effect for every call made after configure_logging()
+# runs, with no other code needing to know the active strategy at all.
 TRADE_LOGGER_NAME = "polina.trade"
 DIAGNOSTICS_LOGGER_NAME = "polina.diagnostics"
 OUTCOME_LOGGER_NAME = "polina.outcomes"
@@ -92,11 +102,19 @@ _BACKUP_COUNT = 5
 _NOISY_THIRD_PARTY_LOGGERS = ("websockets", "aiohttp")
 
 
-def configure_logging(log_dir: Path | str = Path("logs")) -> None:
-    """Set up the developer log (root logger) and the trade log (polina.trade).
+def configure_logging(log_dir: Path | str = Path("logs"), *, strategy_key: str = "polina") -> None:
+    """Set up the developer log (root logger) and the trade/diagnostics/
+    outcomes logger trees, named after whichever strategy is actually
+    running -- e.g. "candle_streak.trade" rather than an always-"polina"
+    name left over from before more than one strategy existed.
 
     Safe to call once at process start, before anything else logs.
     """
+    global TRADE_LOGGER_NAME, DIAGNOSTICS_LOGGER_NAME, OUTCOME_LOGGER_NAME
+    TRADE_LOGGER_NAME = f"{strategy_key}.trade"
+    DIAGNOSTICS_LOGGER_NAME = f"{strategy_key}.diagnostics"
+    OUTCOME_LOGGER_NAME = f"{strategy_key}.outcomes"
+
     log_dir = Path(log_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
 

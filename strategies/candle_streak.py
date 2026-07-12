@@ -27,7 +27,7 @@ Why on_session_resolved() is not overridden:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path
 
@@ -37,12 +37,18 @@ from strategies.base import BaseStrategy
 from strategies.candle_streak_state import (
     DEFAULT_CANDLE_STREAK_STATE_PATH,
     CandleStreakState,
-    load_candle_streak_state,
     save_candle_streak_state,
 )
 from strategies.result import OrderIntent, StrategyResult
 from strategies.types import Outcome, OrderSide, TimeInForce
 from trading.trade_history import compute_pnl_usd
+
+# How many window-lengths late a pending bet's confirmation can be before
+# it's worth a log warning -- e.g. after a Polymarket-side outage skips
+# several windows in a row (see the real incident this was built for: a
+# window's own market stuck open=True/active=False on Gamma). Observation
+# only -- see _pending_age_warning() below, never changes a decision.
+_PENDING_WARNING_WINDOW_MULTIPLIER = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,12 +122,19 @@ class CandleStreakStrategy(BaseStrategy):
         self.settings = settings
         self._state_path = state_path
 
-        state = load_candle_streak_state(path=state_path)
+        # Deliberately always fresh, never loaded from disk -- per explicit
+        # user instruction, every process restart starts CandleStreak at
+        # $0 cumulative profit with no pending bet, even mid-recovery-cycle.
+        # The file is still written on every state change (see _persist())
+        # purely so the current state is visible on disk; it's just never
+        # read back.
+        state = CandleStreakState()
         self._cumulative_profit = state.cumulative_profit
         self._pending_direction = state.pending_direction
         self._pending_bet_amount = state.pending_bet_amount
         self._pending_entry_price = state.pending_entry_price
         self._doublings_so_far = state.doublings_so_far
+        self._pending_placed_at_start = state.pending_placed_at_start
 
         # Same-session re-evaluation dedup only -- deliberately not
         # persisted (see strategies/candle_streak_state.py's module
@@ -143,6 +156,40 @@ class CandleStreakStrategy(BaseStrategy):
         return self._check_for_streak(market)
 
     def _handle_pending_result(self, market: MarketSnapshot) -> StrategyResult:
+        # Computed *before* the inner call -- that call can reset
+        # _pending_placed_at_start to None (win/give-up both go back to
+        # idle), which would make this always see "nothing pending" if
+        # checked afterward instead.
+        warning = self._pending_age_warning(market)
+        result = self._handle_pending_result_inner(market)
+        if warning is not None:
+            result = replace(result, reason=f"{warning} {result.reason}")
+        return result
+
+    def _pending_age_warning(self, market: MarketSnapshot) -> str | None:
+        """None in the normal case -- a pending bet is confirmed one
+        window after it's placed, every time, unless something skipped
+        sessions in between (e.g. the real incident this was built for:
+        Polymarket's own market for a window stuck open=True/active=
+        False, so that window's session never ran at all). Observation
+        only -- never changes what the strategy decides, just makes an
+        unusually long wait visible in the log instead of silent.
+        """
+        if self._pending_placed_at_start is None:
+            return None
+
+        window_seconds = market.market_window_end - market.market_window_start
+        elapsed = market.market_window_start - self._pending_placed_at_start
+        threshold = _PENDING_WARNING_WINDOW_MULTIPLIER * window_seconds
+        if elapsed <= threshold:
+            return None
+
+        return (
+            f"WARNING: pending bet placed {elapsed}s ago (normally ~{window_seconds}s) -- "
+            "check whether the market/exchange is having issues."
+        )
+
+    def _handle_pending_result_inner(self, market: MarketSnapshot) -> StrategyResult:
         if not market.market_history:
             # Catalog stale for this session -- don't mark as handled,
             # the next session's history will reference this same
@@ -211,6 +258,7 @@ class CandleStreakStrategy(BaseStrategy):
         self._pending_bet_amount = None
         self._pending_entry_price = None
         self._doublings_so_far = 0
+        self._pending_placed_at_start = None
 
     def _check_for_streak(self, market: MarketSnapshot) -> StrategyResult:
         self._last_evaluated_slug = market.market_slug
@@ -256,6 +304,10 @@ class CandleStreakStrategy(BaseStrategy):
         self._pending_direction = direction
         self._pending_bet_amount = amount
         self._pending_entry_price = ask
+        # Reset every time a bet actually goes out (fresh or doubled) --
+        # the warning above is about "is *this* pending bet unusually
+        # late to confirm," not the whole recovery cycle's own age.
+        self._pending_placed_at_start = market.market_window_start
         self._persist()
 
         return StrategyResult(
@@ -279,6 +331,7 @@ class CandleStreakStrategy(BaseStrategy):
                 pending_bet_amount=self._pending_bet_amount,
                 pending_entry_price=self._pending_entry_price,
                 doublings_so_far=self._doublings_so_far,
+                pending_placed_at_start=self._pending_placed_at_start,
             ),
             path=self._state_path,
         )

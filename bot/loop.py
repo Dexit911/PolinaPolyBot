@@ -24,6 +24,7 @@ from strategies.base import BaseStrategy
 from strategies.types import Outcome
 from trading.execution import TradeExecutor
 from trading.outcome_catalog import OutcomeCatalog, backfill_outcome_catalog
+from trading.outcome_catalog.ui_snapshot import save_outcome_catalog_snapshot
 from trading.outcome_resolution import resolve_session_outcome
 from trading.pending_resolution import retry_pending_resolutions
 from trading.risk_rules import check_risk_rules, update_risk_state_after_session
@@ -180,6 +181,17 @@ async def run_bot_loop(
                         market_key=market_key,
                         count=len(backfilled_entries),
                     )
+
+                    if backfilled_entries:
+                        # UI-only -- see bot/session.py's own matching
+                        # call for why this can't just wait for the next
+                        # run_market_session() snapshot write.
+                        save_outcome_catalog_snapshot(
+                            outcome_catalog.all_with_start_ts(
+                                most_recent_start_ts=backfilled_entries[-1][0]
+                            ),
+                            window_seconds=config.window_seconds,
+                        )
 
                     catalog_backfilled = True
 

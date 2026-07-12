@@ -1,15 +1,16 @@
-"""Persisted cross-session state for CandleStreakStrategy.
+"""Cross-session state for CandleStreakStrategy, written to disk but
+deliberately never read back.
 
 Easy idea:
     A martingale recovery cycle spans multiple sessions (a bet placed,
     awaiting its result; if lost, a doubled bet next session; and so
-    on). Unlike trading/risk_state.py's RiskState (pure in-memory -- a
-    restart just resets a circuit-breaker counter, an acceptable
-    trade-off there), losing this state on a restart mid-cycle would be
-    a real problem: the bot would come back thinking it's idle, silently
-    lose track of whether the last bet won or lost, and could size the
-    next bet completely wrong. So this is written to disk every time it
-    changes.
+    on), so this needs to survive between evaluate() calls within one
+    running process. It's written to disk on every change too -- purely
+    so the current state is visible/inspectable on disk -- but per
+    explicit user instruction, CandleStreakStrategy.__init__ always
+    starts from a fresh CandleStreakState() rather than loading this
+    file, so a process restart always resets to $0 cumulative profit
+    with no pending bet, even mid-recovery-cycle.
 
 Why a plain JSON file, not trading/trade_history.py's .jsonl pattern:
     trade_history.jsonl is an append-only log of many records, growing
@@ -34,10 +35,10 @@ DEFAULT_CANDLE_STREAK_STATE_PATH = Path("logs") / "candle_streak_state.json"
 
 @dataclass(slots=True)
 class CandleStreakState:
-    """Everything CandleStreakStrategy needs to resume correctly after a
-    restart. The default (all-idle) is always a safe starting point --
-    at worst a resumed process just misses continuing one in-progress
-    recovery cycle, rather than corrupting anything.
+    """Everything CandleStreakStrategy tracks across sessions within one
+    running process. The default (all-idle) is what every process start
+    uses -- see the module docstring for why this is never loaded from
+    the file it's saved to.
     """
 
     cumulative_profit: Decimal = Decimal("0")
@@ -45,6 +46,12 @@ class CandleStreakState:
     pending_bet_amount: Decimal | None = None
     pending_entry_price: Decimal | None = None
     doublings_so_far: int = 0
+    # Unix seconds of the window-start the pending bet was placed during
+    # -- purely so a resumed process can still tell (and warn) if a bet
+    # has been awaiting confirmation unusually long, e.g. after a
+    # Polymarket-side outage skipped several windows in a row. Never
+    # affects any trading decision, see strategies/candle_streak.py.
+    pending_placed_at_start: int | None = None
 
     def to_json_dict(self) -> dict:
         return {
@@ -59,42 +66,8 @@ class CandleStreakState:
                 str(self.pending_entry_price) if self.pending_entry_price is not None else None
             ),
             "doublings_so_far": self.doublings_so_far,
+            "pending_placed_at_start": self.pending_placed_at_start,
         }
-
-    @classmethod
-    def from_json_dict(cls, data: dict) -> "CandleStreakState":
-        pending_direction = data.get("pending_direction")
-        pending_bet_amount = data.get("pending_bet_amount")
-        pending_entry_price = data.get("pending_entry_price")
-        return cls(
-            cumulative_profit=Decimal(str(data["cumulative_profit"])),
-            pending_direction=Outcome(pending_direction) if pending_direction is not None else None,
-            pending_bet_amount=(
-                Decimal(str(pending_bet_amount)) if pending_bet_amount is not None else None
-            ),
-            pending_entry_price=(
-                Decimal(str(pending_entry_price)) if pending_entry_price is not None else None
-            ),
-            doublings_so_far=int(data["doublings_so_far"]),
-        )
-
-
-def load_candle_streak_state(
-    path: Path = DEFAULT_CANDLE_STREAK_STATE_PATH,
-) -> CandleStreakState:
-    """Load persisted state, or a fresh (all-idle) one if there's
-    nothing there yet or the file is corrupt -- same "don't crash on
-    bad data, just don't have it" precedent trading/trade_history.py::
-    load_trade_history already sets.
-    """
-    if not path.exists():
-        return CandleStreakState()
-
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return CandleStreakState.from_json_dict(data)
-    except (json.JSONDecodeError, KeyError, ValueError, TypeError):
-        return CandleStreakState()
 
 
 def save_candle_streak_state(

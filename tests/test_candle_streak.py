@@ -12,7 +12,9 @@ NONE breaking a streak, fresh-bet sizing off start_trade_amount_usd +
 cumulative_profit, win banking profit and going idle, loss doubling the
 exact dollar amount, the max_doublings give-up cap, immediate
 re-eligibility after giving up (no cooldown), the same-session
-re-evaluation guard, and state surviving a simulated restart.
+re-evaluation guard, and state always resetting fresh on every restart
+(explicit user choice: even a mid-recovery-cycle pending bet is dropped,
+never resumed from disk).
 """
 
 from decimal import Decimal
@@ -51,11 +53,13 @@ def snapshot(
     *,
     up_ask: Decimal | None = DEFAULT_ASK,
     down_ask: Decimal | None = DEFAULT_ASK,
+    window_start: int = 0,
+    window_seconds: int = 300,
 ) -> MarketSnapshot:
     return MarketSnapshot(
         market_slug=slug,
-        market_window_start=0,
-        market_window_end=300,
+        market_window_start=window_start,
+        market_window_end=window_start + window_seconds,
         price_to_beat=Decimal("100"),
         current_price=None,
         up_best_ask=up_ask,
@@ -218,7 +222,11 @@ def test_no_liquidity_skips_without_losing_state(tmp_path):
     assert strategy._pending_direction is None
 
 
-def test_state_survives_a_simulated_restart(tmp_path):
+def test_state_always_resets_on_restart(tmp_path):
+    """Explicit user choice: a restart always starts CandleStreak fresh,
+    even mid-recovery-cycle -- the persisted file is written (in case it's
+    useful to inspect) but deliberately never read back.
+    """
     state_path = tmp_path / "candle_streak_state.json"
     settings = make_settings(streak_length=2)
 
@@ -230,10 +238,10 @@ def test_state_survives_a_simulated_restart(tmp_path):
     # Simulate a restart: brand new instance, same settings, same file.
     resumed = CandleStreakStrategy(settings=settings, state_path=state_path)
 
-    assert resumed._pending_direction == strategy._pending_direction
-    assert resumed._pending_bet_amount == strategy._pending_bet_amount
-    assert resumed._cumulative_profit == strategy._cumulative_profit
-    assert resumed._doublings_so_far == strategy._doublings_so_far
+    assert resumed._pending_direction is None
+    assert resumed._pending_bet_amount is None
+    assert resumed._cumulative_profit == Decimal("0")
+    assert resumed._doublings_so_far == 0
 
 
 def test_missing_state_file_starts_fresh_and_idle(tmp_path):
@@ -242,3 +250,52 @@ def test_missing_state_file_starts_fresh_and_idle(tmp_path):
     )
     assert strategy._cumulative_profit == Decimal("0")
     assert strategy._pending_direction is None
+
+
+def test_no_warning_when_pending_bet_confirmed_on_schedule(tmp_path):
+    """Normal case: checked exactly one window later -- no warning."""
+    strategy = make_strategy(tmp_path, streak_length=2)
+    strategy.evaluate(snapshot("s1", (Outcome.UP, Outcome.UP), window_start=0))
+
+    result = strategy.evaluate(snapshot("s2", (Outcome.UP, Outcome.DOWN), window_start=300))
+
+    assert "WARNING" not in result.reason
+
+
+def test_warning_when_pending_bet_confirmed_much_later_than_scheduled(tmp_path):
+    """Real scenario this was built for: several windows got skipped in a
+    row (e.g. Polymarket's own market for one of them stuck open=True/
+    active=False), so the bet placed at window_start=0 isn't checked
+    until window_start=1500 -- 5 windows late, past the 4-window
+    threshold. Purely observational: the win/loss decision itself is
+    unaffected, only the log message gains a warning prefix.
+    """
+    strategy = make_strategy(tmp_path, streak_length=2)
+    strategy.evaluate(snapshot("s1", (Outcome.UP, Outcome.UP), window_start=0))
+
+    result = strategy.evaluate(
+        snapshot("s2", (Outcome.UP, Outcome.DOWN), window_start=1500)
+    )
+
+    assert "WARNING" in result.reason
+    # The actual decision (this was a win: bet UP, outcome UP) is untouched.
+    assert result.order is None
+    assert strategy._pending_direction is None
+    assert strategy._cumulative_profit > 0
+
+
+def test_pending_placed_at_start_does_not_survive_a_restart(tmp_path):
+    state_path = tmp_path / "candle_streak_state.json"
+    settings = make_settings(streak_length=2)
+
+    strategy = CandleStreakStrategy(settings=settings, state_path=state_path)
+    strategy.evaluate(snapshot("s1", (Outcome.UP, Outcome.UP), window_start=0))
+    assert strategy._pending_placed_at_start == 0
+
+    resumed = CandleStreakStrategy(settings=settings, state_path=state_path)
+    assert resumed._pending_placed_at_start is None
+
+    # Resumed instance is idle, so this starts a brand new streak check,
+    # not a confirmation of the dropped pending bet -- no warning possible.
+    result = resumed.evaluate(snapshot("s2", (Outcome.UP, Outcome.DOWN), window_start=1500))
+    assert "WARNING" not in result.reason

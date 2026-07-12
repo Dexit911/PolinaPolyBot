@@ -147,6 +147,20 @@ async def initialize_market_state(
                     source=resolved_source.value,
                 )
 
+            if resolved_entries:
+                # UI-only, same reasoning as run_market_session's own
+                # snapshot write below -- this can resolve new entries
+                # mid-session (the background next-window prep task also
+                # calls initialize_market_state()), which would otherwise
+                # leave the Run tab's outcome strip refreshing against a
+                # snapshot file that's a whole session stale.
+                save_outcome_catalog_snapshot(
+                    outcome_catalog.all_with_start_ts(
+                        most_recent_start_ts=resolved_entries[-1][0]
+                    ),
+                    window_seconds=config.window_seconds,
+                )
+
     async with aiohttp.ClientSession(
         timeout=REQUEST_TIMEOUT,
         connector=connector,
