@@ -1,0 +1,136 @@
+"""Stats tab: win/loss/profit-factor history, read straight from disk.
+
+Reads trading/trade_history.py's JSONL file directly -- it never imports
+bot.loop/bot.session (see ui/bot_process.py for why), and doesn't need to:
+the bot subprocess is the only writer, this tab is only ever a reader (plus
+the Clear button, which just deletes the file). Reload happens whenever
+this tab gains focus (see App._on_tab_changed in ui/app.py), same pattern
+as the config tabs picking up hand-edited files.
+"""
+
+from __future__ import annotations
+
+import tkinter as tk
+from datetime import datetime
+from decimal import Decimal
+from tkinter import messagebox, ttk
+
+from trading.trade_history import DEFAULT_TRADE_HISTORY_PATH, clear_trade_history, load_trade_history
+from ui.i18n import t
+
+_COLUMNS = ("time", "market", "side", "entry_price", "amount", "result", "pnl")
+
+
+class StatsTab(ttk.Frame):
+    def __init__(self, parent: tk.Widget) -> None:
+        super().__init__(parent, padding=12)
+        self._build()
+        self.reload()
+
+    def _build(self) -> None:
+        summary = ttk.LabelFrame(self, text=t("Summary"))
+        summary.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        self.columnconfigure(0, weight=1)
+
+        self._summary_var = tk.StringVar(value="")
+        ttk.Label(summary, textvariable=self._summary_var, justify="left").grid(
+            row=0, column=0, sticky="w", padx=8, pady=8
+        )
+
+        controls = ttk.Frame(self)
+        controls.grid(row=1, column=0, sticky="w", pady=(0, 8))
+        ttk.Button(controls, text=t("Refresh"), command=self.reload).pack(side="left", padx=(0, 6))
+        ttk.Button(controls, text=t("Clear history"), command=self._on_clear).pack(side="left")
+
+        table_frame = ttk.Frame(self)
+        table_frame.grid(row=2, column=0, sticky="nsew")
+        self.rowconfigure(2, weight=1)
+
+        self._tree = ttk.Treeview(table_frame, columns=_COLUMNS, show="headings", height=14)
+        headings = {
+            "time": t("Time"),
+            "market": t("Market"),
+            "side": t("Side"),
+            "entry_price": t("Entry price"),
+            "amount": t("Amount (USD)"),
+            "result": t("Result"),
+            "pnl": t("P&L (USD)"),
+        }
+        widths = {
+            "time": 125,
+            "market": 190,
+            "side": 50,
+            "entry_price": 75,
+            "amount": 85,
+            "result": 70,
+            "pnl": 75,
+        }
+        for column in _COLUMNS:
+            self._tree.heading(column, text=headings[column])
+            self._tree.column(column, width=widths[column], anchor="w")
+
+        scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=self._tree.yview)
+        self._tree.configure(yscrollcommand=scrollbar.set)
+        self._tree.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+    def reload(self) -> None:
+        history = load_trade_history(DEFAULT_TRADE_HISTORY_PATH)
+
+        win_rate = history.win_rate
+        win_rate_text = t("n/a") if win_rate is None else f"{win_rate * 100:.1f}%"
+        profit_factor = history.profit_factor
+        profit_factor_text = t("n/a") if profit_factor is None else f"{profit_factor:.2f}"
+
+        self._summary_var.set(
+            t(
+                "Sessions seen: {sessions}    Trades placed: {trades}\n"
+                "Wins: {wins}    Losses: {losses}    Win rate: {win_rate}\n"
+                "Profit factor: {profit_factor}    Total P&L: ${total_pnl}",
+                sessions=history.sessions_seen,
+                trades=history.trades_placed,
+                wins=history.win_count,
+                losses=history.loss_count,
+                win_rate=win_rate_text,
+                profit_factor=profit_factor_text,
+                total_pnl=f"{history.total_pnl_usd:.2f}",
+            )
+        )
+
+        self._tree.delete(*self._tree.get_children())
+        # Newest first -- what just happened is what you came to check.
+        for record in reversed(history.records):
+            if not record.traded:
+                continue
+            time_text = datetime.fromtimestamp(record.resolved_at_ms / 1000).strftime(
+                "%Y-%m-%d %H:%M:%S"
+            )
+            result_text = t("WIN") if record.won else t("LOSS")
+            self._tree.insert(
+                "",
+                "end",
+                values=(
+                    time_text,
+                    record.market_slug,
+                    record.outcome_held.value.upper() if record.outcome_held else "",
+                    _format_decimal(record.entry_price),
+                    _format_decimal(record.amount_usd),
+                    result_text,
+                    _format_decimal(record.pnl_usd, signed=True),
+                ),
+            )
+
+    def _on_clear(self) -> None:
+        if not messagebox.askyesno(
+            t("Clear history"),
+            t("This permanently deletes all recorded session/trade history. Continue?"),
+        ):
+            return
+        clear_trade_history(DEFAULT_TRADE_HISTORY_PATH)
+        self.reload()
+
+
+def _format_decimal(value: Decimal | None, *, signed: bool = False) -> str:
+    if value is None:
+        return ""
+    return f"{value:+.2f}" if signed else f"{value:.2f}"

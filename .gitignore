@@ -5,7 +5,15 @@ __pycache__/
 
 # C extensions
 *.so
+.env
 
+# Packaged portable distribution (large binary, rebuild via PyInstaller instead of committing)
+PolinaPolyBot_portable.zip
+
+# Runtime-generated: bot logs, lock file, persisted trade ledger, ad-hoc
+# trade reports -- none of this is source, all of it is per-machine state.
+logs/
+trade_history_debug.txt
 # Distribution / packaging
 .Python
 build/

@@ -24,13 +24,12 @@ from typing import Any
 
 import aiohttp
 
-from configs.markets import DEFAULT_MARKET_KEY, MarketConfig, get_market_config
+from configs.market_config import DEFAULT_MARKET_KEY, MarketConfig, get_market_config
 from market.api import REQUEST_TIMEOUT, json_ready, to_decimal, utc_iso_from_seconds
 from market.clob import best_ask, best_bid, get_order_book
 from market.gamma import find_current_market, get_outcome_tokens
 from market.price_to_beat import get_price_to_beat
 from market.rtds import get_chainlink_price_near_start
-from bot.session import initialize_market_state
 from .state import LiveMarketState
 
 

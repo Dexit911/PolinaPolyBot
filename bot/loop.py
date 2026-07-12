@@ -1,0 +1,321 @@
+"""Always-on bot loop.
+
+The loop only decides when to start another market session. It does not evaluate
+the strategy itself and does not know how orders work.
+"""
+
+import asyncio
+import contextlib
+import logging
+import time
+from decimal import Decimal
+
+from bot.heartbeat import strategy_live_feeds, strategy_requires_boundary_prep
+from bot.logging_setup import log_outcome_event, log_trade_event
+from bot.session import initialize_market_state, run_market_session
+from configs.market_config import get_market_config
+from configs.risk_config import DEFAULT_RISK_SETTINGS
+from configs.timeframe_config import get_timeframe_config
+from market.api import et_iso_from_seconds
+from market.listeners import ListenerConfig
+from market.live_feeds import LiveFeed
+from market.state import LiveMarketState
+from strategies.base import BaseStrategy
+from strategies.types import Outcome
+from trading.execution import TradeExecutor
+from trading.outcome_catalog import OutcomeCatalog, backfill_outcome_catalog
+from trading.outcome_resolution import resolve_session_outcome
+from trading.pending_resolution import retry_pending_resolutions
+from trading.risk_rules import check_risk_rules, update_risk_state_after_session
+from trading.risk_state import RiskState
+from trading.session_state import SessionState
+from trading.trade_history import SessionRecord, TradeHistory, compute_pnl_usd
+
+logger = logging.getLogger(__name__)
+
+
+async def run_bot_loop(
+    *,
+    market_key: str,
+    strategy: BaseStrategy,
+    evaluate_every_seconds: float,
+    listener_config: ListenerConfig,
+    executor: TradeExecutor,
+    trade_history: TradeHistory,
+    outcome_catalog: OutcomeCatalog,
+    retry_seconds: float = 5.0,
+) -> None:
+    """Keep starting market sessions until the process is cancelled.
+
+    For sessions that must wait for a clean boundary instead of joining
+    one already in progress -- either because the timeframe itself
+    doesn't allow it (TimeframeConfig.allow_join_active_session=False,
+    e.g. 5m) or because the active strategy's own required feeds do (see
+    strategy_needs_prep below) -- the next window's anchor price can only
+    be captured in a short window around its boundary. If preparing for
+    it only started once the current session fully tore down, that
+    window would usually already be gone -- so preparation for the next
+    session starts in the background as soon as the current one starts,
+    not after it ends.
+    """
+    if retry_seconds <= 0:
+        raise ValueError("retry_seconds must be greater than 0")
+
+    config = get_market_config(market_key)
+    timeframe = get_timeframe_config(config.timeframe_key)
+    risk_settings = DEFAULT_RISK_SETTINGS
+    risk_state = RiskState()
+
+    # Only strategies that declare LiveFeed.MARKET_HISTORY get anything
+    # written into outcome_catalog at all -- same declarative mechanism
+    # every other data need goes through (see strategies/base.py::
+    # BaseStrategy.required_live_feeds). Computed once: it can't change
+    # mid-process, since the strategy instance doesn't either.
+    wants_history = LiveFeed.MARKET_HISTORY in strategy_live_feeds(strategy)
+
+    # Whether the active strategy needs a real anchor price at a window's
+    # own exact start (see market/live_feeds.py::
+    # FEEDS_REQUIRING_BOUNDARY_PREP) -- independent of wants_history even
+    # though both currently key off MARKET_HISTORY, since a future feed
+    # could need one without the other. This is what lets any timeframe
+    # (not just 5m) take the RTDS boundary-prep path in bot/session.py::
+    # initialize_market_state() when the strategy actually needs it.
+    strategy_needs_prep = strategy_requires_boundary_prep(strategy)
+
+    # One-time, startup-only Gamma seed for outcome_catalog (see trading/
+    # outcome_backfill.py) -- never repeated, even across the live_state=
+    # None retry path below, and independent of whichever timeframe this
+    # is: it only needs already-closed Gamma slugs, not a live RTDS chain.
+    catalog_backfilled = False
+
+    live_state: LiveMarketState | None = None
+    last_risk_block_reason: str | None = None
+
+    while True:
+        # Risk circuit breaker: checked once per session-start attempt, not
+        # per heartbeat -- see trading/risk_rules.py for why this is a
+        # separate, coarser layer from trading/session_rules.py.
+        current_balance = await executor.get_balance_usd()
+        risk_check = check_risk_rules(
+            risk_state=risk_state,
+            settings=risk_settings,
+            current_balance_usd=current_balance,
+        )
+        if not risk_check.allowed:
+            if risk_check.reason != last_risk_block_reason:
+                log_trade_event(
+                    risk_check.reason,
+                    event="risk_stopped",
+                    reason=risk_check.reason,
+                )
+                last_risk_block_reason = risk_check.reason
+            # Discard any already-prepared state -- by the time the risk
+            # rules allow trading again, that window will be long gone.
+            live_state = None
+            await asyncio.sleep(retry_seconds)
+            continue
+        last_risk_block_reason = None
+
+        # Fixes up any earlier session that couldn't be confirmed at the
+        # time (Gamma hadn't settled it yet) -- see trading/outcome_
+        # resolution.py and trading/pending_resolution.py for why this is a
+        # retry instead of a guess. No-op, no network calls, if nothing's
+        # pending. Purely for the persisted ledger (Stats tab) and the
+        # strategy's own on_session_resolved() notification -- unrelated to
+        # outcome_catalog, which is fed independently from our own anchor-
+        # price captures (see bot/session.py::initialize_market_state).
+        await retry_pending_resolutions(
+            trade_history,
+            strategy=strategy,
+            market_key=market_key,
+        )
+
+        next_state_task: asyncio.Task[LiveMarketState] | None = None
+        try:
+            if live_state is None:
+                live_state = await initialize_market_state(
+                    market_key,
+                    listener_config=listener_config,
+                    outcome_catalog=outcome_catalog if wants_history else None,
+                    require_boundary_prep=strategy_needs_prep,
+                )
+
+                if wants_history and not catalog_backfilled:
+                    backfilled_entries = await backfill_outcome_catalog(
+                        outcome_catalog,
+                        config,
+                        before_start_ts=live_state.market_window_start,
+                    )
+                    for backfilled_start_ts, backfilled_outcome in backfilled_entries:
+                        log_outcome_event(
+                            f"Outcome computed: {backfilled_outcome.value.upper()} "
+                            f"for window ending "
+                            f"{et_iso_from_seconds(backfilled_start_ts + config.window_seconds)}",
+                            event="outcome_computed",
+                            market_slug=config.slug_for_start(backfilled_start_ts),
+                            outcome=backfilled_outcome.value,
+                            window_start_ts=backfilled_start_ts,
+                            source="gamma",
+                        )
+
+                    # One summary line for the whole backfilled list, same
+                    # shape as bot/session.py's catalog_snapshot log --
+                    # this is the one-time Gamma seed's equivalent of that,
+                    # not a duplicate of it (that one logs on every session
+                    # start; this logs once, when the startup backfill
+                    # itself finishes).
+                    backfill_text = (
+                        ", ".join(
+                            f"{backfilled_outcome.value.upper()}[gamma]: "
+                            f"{et_iso_from_seconds(backfilled_start_ts + config.window_seconds)}"
+                            for backfilled_start_ts, backfilled_outcome in backfilled_entries
+                        )
+                        if backfilled_entries
+                        else "(empty)"
+                    )
+                    log_outcome_event(
+                        f"Gamma backfill complete for {market_key}: {backfill_text}",
+                        event="catalog_backfilled",
+                        market_key=market_key,
+                        count=len(backfilled_entries),
+                    )
+
+                    catalog_backfilled = True
+
+            if not timeframe.allow_join_active_session or strategy_needs_prep:
+                next_state_task = asyncio.create_task(
+                    initialize_market_state(
+                        market_key,
+                        target_start_ts=live_state.market_window_end,
+                        listener_config=listener_config,
+                        outcome_catalog=outcome_catalog if wants_history else None,
+                        require_boundary_prep=strategy_needs_prep,
+                    ),
+                    name=f"{market_key} next-window prep",
+                )
+
+            session_state = await run_market_session(
+                market_key=market_key,
+                strategy=strategy,
+                evaluate_every_seconds=evaluate_every_seconds,
+                listener_config=listener_config,
+                executor=executor,
+                live_state=live_state,
+                outcome_catalog=outcome_catalog,
+            )
+
+            resolved_outcome = await resolve_session_outcome(
+                market_slug=live_state.market_slug,
+            )
+
+            update_risk_state_after_session(
+                risk_state=risk_state,
+                session_state=session_state,
+                resolved_outcome=resolved_outcome,
+            )
+
+            won, profit_usd = _resolve_trade_result(session_state, resolved_outcome)
+
+            _record_session_history(
+                trade_history=trade_history,
+                session_state=session_state,
+                resolved_outcome=resolved_outcome,
+                won=won,
+                profit_usd=profit_usd,
+            )
+
+            note = strategy.on_session_resolved(
+                traded=session_state.entry is not None,
+                won=won,
+                amount_usd=(
+                    session_state.entry.amount_usd if session_state.entry is not None else None
+                ),
+                profit_usd=profit_usd,
+                outcome=(
+                    session_state.entry.outcome if session_state.entry is not None else None
+                ),
+            )
+            if note is not None:
+                log_trade_event(note, event="strategy_state", reason=note)
+
+            live_state = await next_state_task if next_state_task is not None else None
+
+        except asyncio.CancelledError:
+            await _discard(next_state_task)
+            raise
+        except Exception:
+            # A network/API problem should not kill the whole bot during testing.
+            logger.exception("Market session failed; retrying soon")
+            await _discard(next_state_task)
+            live_state = None
+            await asyncio.sleep(retry_seconds)
+
+
+async def _discard(task: "asyncio.Task[LiveMarketState] | None") -> None:
+    """Cancel a background next-window prep task we're no longer going to use."""
+    if task is None:
+        return
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError, Exception):
+        await task
+
+
+def _resolve_trade_result(
+    session_state: SessionState, resolved_outcome: Outcome | None
+) -> tuple[bool | None, Decimal | None]:
+    """Won/profit for the trade this session placed, if any -- computed once
+    and shared by _record_session_history() and the strategy's
+    on_session_resolved() hook below, rather than each recomputing it.
+    """
+    entry = session_state.entry
+    if entry is None or resolved_outcome is None:
+        return None, None
+
+    won = resolved_outcome == entry.outcome
+    profit_usd = compute_pnl_usd(
+        entry_price=entry.entry_price, amount_usd=entry.amount_usd, won=won
+    )
+    return won, profit_usd
+
+
+def _record_session_history(
+    *,
+    trade_history: TradeHistory,
+    session_state: SessionState,
+    resolved_outcome: Outcome | None,
+    won: bool | None,
+    profit_usd: Decimal | None,
+) -> None:
+    """Append one SessionRecord for the session that just ended -- every
+    session, traded or not, so the Stats tab can show "how many sessions
+    ran" as well as "how many actually traded."
+
+    Independent of update_risk_state_after_session() above -- neither reads
+    the other's state. Both just happen to share the same resolved_outcome,
+    from trading/outcome_resolution.py, computed once by the caller.
+    """
+    entry = session_state.entry
+    if entry is None:
+        trade_history.add(
+            SessionRecord(
+                market_slug=session_state.market_slug,
+                resolved_at_ms=time.time_ns() // 1_000_000,
+                traded=False,
+                resolved_outcome=resolved_outcome,
+            )
+        )
+        return
+
+    trade_history.add(
+        SessionRecord(
+            market_slug=session_state.market_slug,
+            resolved_at_ms=time.time_ns() // 1_000_000,
+            traded=True,
+            outcome_held=entry.outcome,
+            resolved_outcome=resolved_outcome,
+            won=won,
+            entry_price=entry.entry_price,
+            amount_usd=entry.amount_usd,
+            pnl_usd=profit_usd,
+        )
+    )

@@ -18,13 +18,15 @@ Current contents:
 """
 
 import asyncio
+from decimal import Decimal
 from typing import Any
 
 import aiohttp
 
-from configs.markets import MarketConfig
+from configs.market_config import MarketConfig
 from market.api import GAMMA_API, parse_json_array, request_json
 from market.clob import get_polymarket_server_time
+from strategies.types import Outcome
 
 
 def normalize_market_response(data: Any) -> dict[str, Any] | None:
@@ -178,3 +180,75 @@ def get_outcome_tokens(
         raise RuntimeError(f"Could not map Up/Down outcomes: {outcomes!r}")
 
     return tokens, gamma_prices
+
+
+def _winner_from_outcomes(outcomes: list[Any], prices: list[Any]) -> Outcome | None:
+    """Used by get_resolved_outcome() below to turn Gamma's two parallel
+    arrays (["Up", "Down"], ["1", "0"]) into "which one actually won".
+
+    A resolved binary market settles its winning outcome price at 1 --
+    anything short of decisively over half isn't a real settlement yet
+    (e.g. still 0.5/0.5, or a "closed" market pending resolution).
+    """
+    if not outcomes or len(outcomes) != len(prices):
+        return None
+
+    winning_key: str | None = None
+    winning_price = Decimal("-1")
+    for outcome, price in zip(outcomes, prices):
+        normalized = str(outcome).strip().lower()
+        if normalized in {"up", "yes"}:
+            key = "up"
+        elif normalized in {"down", "no"}:
+            key = "down"
+        else:
+            continue
+
+        try:
+            price_decimal = Decimal(str(price))
+        except Exception:
+            continue
+
+        if price_decimal > winning_price:
+            winning_price = price_decimal
+            winning_key = key
+
+    if winning_key is None or winning_price < Decimal("0.5"):
+        return None
+
+    return Outcome.UP if winning_key == "up" else Outcome.DOWN
+
+
+async def get_resolved_outcome(
+    session: aiohttp.ClientSession,
+    slug: str,
+) -> Outcome | None:
+    """Ask Gamma which side actually won a market, once it has resolved.
+
+    This is Polymarket's own settlement -- ground truth for win/loss
+    bookkeeping (trading/trade_history.py). Wrapped by trading/outcome_
+    resolution.py::resolve_session_outcome(), which callers elsewhere
+    should use instead of this function directly -- there's no self-
+    computed fallback (removed on purpose: a wrong-but-confident guess is
+    worse than a gap that trading/pending_resolution.py retries later).
+
+    Returns None whenever the real outcome isn't known yet -- market still
+    open, not yet settled, or a malformed/inconclusive response -- so
+    callers can fall back rather than record a guess.
+    """
+    try:
+        raw_market = await request_json(
+            session, "GET", f"{GAMMA_API}/markets/slug/{slug}"
+        )
+    except Exception:
+        return None
+
+    market = normalize_market_response(raw_market)
+    if market is None or not bool(market.get("closed", False)):
+        return None
+
+    outcomes = parse_json_array(market.get("outcomes"), "outcomes", required=False)
+    prices = parse_json_array(
+        market.get("outcomePrices"), "outcomePrices", required=False
+    )
+    return _winner_from_outcomes(outcomes, prices)

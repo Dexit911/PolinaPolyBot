@@ -1,3 +1,4 @@
+
 """RTDS websocket helpers for live crypto prices.
 
 Easy idea:
@@ -23,7 +24,7 @@ from typing import Any
 
 import websockets
 
-from configs.markets import MarketConfig
+from configs.market_config import MarketConfig
 from market.api import RTDS_WS, utc_iso_from_seconds
 
 

@@ -1,0 +1,37 @@
+"""Render Python values back into literal source text.
+
+Used by ui/config_writer.py to regenerate configs/*.py files from settings
+built out of the UI's forms. Deliberately narrow -- only the value types
+that actually appear in PolinaSettings, RiskSettings, and
+ScheduleConfig/BlackoutWindow are supported. Anything else is a bug in the
+caller, not something to silently coerce.
+"""
+
+import json
+from datetime import time
+from decimal import Decimal
+
+from trading.schedule import Weekday
+
+
+def render_literal(value: object) -> str:
+    if value is None:
+        return "None"
+    if isinstance(value, bool):
+        return "True" if value else "False"
+    # Weekday is an IntEnum -- it must be checked before the plain-int
+    # branch below, or every Weekday value renders as a bare integer.
+    if isinstance(value, Weekday):
+        return f"Weekday.{value.name}"
+    if isinstance(value, Decimal):
+        return f'Decimal("{format(value, "f")}")'
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        return json.dumps(value)
+    if isinstance(value, time):
+        parts = [value.hour, value.minute]
+        if value.second:
+            parts.append(value.second)
+        return f"time({', '.join(str(part) for part in parts)})"
+    raise TypeError(f"render_literal: no renderer for {type(value)!r}")

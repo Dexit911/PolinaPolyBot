@@ -19,8 +19,11 @@ from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import aiohttp
+
+_EASTERN = ZoneInfo("America/New_York")
 
 
 GAMMA_API = "https://gamma-api.polymarket.com"
@@ -63,6 +66,16 @@ def api_iso_from_seconds(timestamp: int) -> str:
     return datetime.fromtimestamp(timestamp, tz=timezone.utc).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
     )
+
+
+def et_iso_from_seconds(timestamp: float) -> str:
+    """Turn a Unix timestamp into a human-readable US Eastern time string,
+    for log lines a person reads directly (e.g. bot/session.py's
+    outcome_resolved event) -- not used for anything machine-parsed, which
+    is why this doesn't bother disambiguating EST/EDT, just a fixed "ET"
+    suffix.
+    """
+    return datetime.fromtimestamp(timestamp, tz=_EASTERN).strftime("%Y-%m-%d %H:%M:%S ET")
 
 
 def parse_json_array(value: Any, field_name: str, *, required: bool) -> list[Any]:

@@ -1,5 +1,5 @@
-from credentials import ClientCredentials, save_credentials
-from clob_client import build_client, create_api_credentials
+from auth.credentials import ClientCredentials, save_credentials
+from auth.clob_client import build_client, create_api_credentials
 
 
 def setup_client():

@@ -2,14 +2,14 @@ from __future__ import annotations
 
 from py_clob_client_v2 import ApiCreds, ClobClient
 
-from credentials import ClientCredentials, load_credentials
+from auth.credentials import ClientCredentials, load_credentials
 
 
 HOST = "https://clob.polymarket.com"
 CHAIN_ID = 137
 
 # Change this to the correct type for your wallet.
-SIGNATURE_TYPE = 1
+SIGNATURE_TYPE = 3
 
 
 def create_api_credentials(

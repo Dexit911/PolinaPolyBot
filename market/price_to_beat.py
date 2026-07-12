@@ -20,12 +20,17 @@ Later safety step:
         - verified true/false
 """
 
+import asyncio
+import contextlib
+import time
+from decimal import Decimal
 from typing import Any
 
 import aiohttp
 
-from configs.markets import MarketConfig
+from configs.market_config import MarketConfig
 from market.api import CRYPTO_PRICE_API, api_iso_from_seconds, request_json
+from market.listeners import ListenerConfig, run_chainlink_price_listener
 
 
 async def get_price_to_beat(
@@ -63,3 +68,76 @@ async def get_price_to_beat(
         raise RuntimeError(f"Price-to-beat response has no openPrice: {data!r}")
 
     return {"price_to_beat": float(open_price), "raw": data}
+
+
+class _ClosestPriceTracker:
+    """Keeps whichever observed tick lands closest to a target timestamp.
+
+    Chainlink ticks arrive asynchronously, not phase-locked to window
+    boundaries, so "the value at the exact boundary instant" is almost
+    always the last tick *before* it unless a post-boundary tick is also
+    given a chance to arrive and be compared. This tracker keeps the single
+    closest tick seen on either side of target_ms, not just the latest one.
+    """
+
+    def __init__(self, target_ms: int, stop_at_unix: int) -> None:
+        self._target_ms = target_ms
+        self._stop_at_unix = stop_at_unix
+        self.best_price: Decimal | None = None
+        self.best_timestamp_ms: int | None = None
+        self._best_distance_ms: int | None = None
+
+    def is_finished(self, current_unix: int) -> bool:
+        return current_unix >= self._stop_at_unix
+
+    def update_current_price(self, price: Decimal, timestamp_ms: int) -> None:
+        distance_ms = abs(timestamp_ms - self._target_ms)
+        if self._best_distance_ms is None or distance_ms < self._best_distance_ms:
+            self.best_price = price
+            self.best_timestamp_ms = timestamp_ms
+            self._best_distance_ms = distance_ms
+
+
+async def get_price_to_beat_from_rtds(
+    config: MarketConfig,
+    listener_config: ListenerConfig,
+    target_start_ts: int,
+    grace_seconds: int = 3,
+) -> tuple[Decimal, int]:
+    """Capture the anchor price for a window boundary from the live Chainlink
+    feed instead of the REST endpoint.
+
+    The REST price-to-beat value is unreliable right at the start of a
+    window for some timeframes (e.g. 5m). This reuses the same long-running
+    listener the live session uses for current_price, started slightly
+    before target_start_ts so the socket/subscription is already warm, and
+    kept running a few seconds past target_start_ts (grace_seconds) so a
+    post-boundary tick gets a chance to arrive too. Whichever single tick
+    lands closest to target_start_ts -- before or after it -- is returned.
+    """
+    tracker = _ClosestPriceTracker(
+        target_ms=target_start_ts * 1000,
+        stop_at_unix=target_start_ts + grace_seconds,
+    )
+
+    listener_task = asyncio.create_task(
+        run_chainlink_price_listener(tracker, config, listener_config),
+        name=f"{config.key} pre-window anchor capture",
+    )
+
+    try:
+        remaining = (target_start_ts + grace_seconds) - int(time.time())
+        if remaining > 0:
+            await asyncio.sleep(remaining)
+    finally:
+        listener_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await listener_task
+
+    if tracker.best_price is None or tracker.best_timestamp_ms is None:
+        raise RuntimeError(
+            f"Could not capture an anchor price for {config.key} at window "
+            f"start {target_start_ts}"
+        )
+
+    return tracker.best_price, tracker.best_timestamp_ms

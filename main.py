@@ -1,117 +1,25 @@
-"""Command-line runner for one Polymarket bot session.
-
-This file is the current "start button" for the bot:
-    1. Read CLI settings.
-    2. Create the strategy.
-    3. Start one market session.
-    4. Keep restarting when the market finishes or a recoverable error happens.
-
-Later, some of this will move into a trading/market loop. For now, keeping the
-flow here makes it easier to see the whole bot lifecycle in one place.
-"""
+"""Command-line start button for PolinaPolyBot."""
 
 import argparse
 import asyncio
-import time
-from collections.abc import Iterable
-from datetime import datetime
+import logging
 
-from configs.markets import DEFAULT_MARKET_KEY, MARKET_CONFIGS, get_market_config
-from configs.polina import DEFAULT_POLINA_SETTINGS
-from market.live_feeds import DEFAULT_LIVE_FEEDS, LiveFeed
-from market.listeners import ListenerConfig, start_market_listeners
-from bot.session import initialize_market_state
-from market.state import LiveMarketState
+from auth.clob_client import build_client
+from auth.credentials import load_credentials
+from bot.logging_setup import configure_logging, log_trade_event
+from bot.loop import run_bot_loop
+from bot.process_lock import BotAlreadyRunningError, ProcessLock
+from configs.market_config import DEFAULT_MARKET_KEY, MARKET_CONFIGS, get_market_config
+from configs.polina_config import DEFAULT_POLINA_SETTINGS
+from configs.trading_config import DEFAULT_TRADING_SETTINGS
+from market.listeners import ListenerConfig
 from strategies.polina import PolinaStrategy
+from trading.execution import LiveExecutor, PaperExecutor, TradeExecutor
+from trading.outcome_catalog import OutcomeCatalog
+from trading.trade_history import load_trade_history
 
 
-def strategy_live_feeds(strategy: object) -> frozenset[LiveFeed]:
-    """Ask a strategy which live feeds it needs before each heartbeat."""
-    feeds: Iterable[LiveFeed] = getattr(
-        strategy,
-        "required_live_feeds",
-        DEFAULT_LIVE_FEEDS,
-    )
-    return frozenset(feeds)
-
-
-async def run_market_session(
-    *,
-    market_key: str,
-    strategy: PolinaStrategy,
-    evaluate_every_seconds: float,
-    listener_config: ListenerConfig,
-) -> None:
-    """Run one market window from initial state until the market ends.
-
-    Session setup happens once:
-        - find/load the market slug
-        - load price_to_beat
-        - map Up/Down token IDs
-
-    Then listeners keep LiveMarketState fresh while the heartbeat loop keeps
-    creating snapshots and asking the strategy what to do.
-    """
-    config = get_market_config(market_key)
-    required_feeds = strategy_live_feeds(strategy)
-
-    # Fixed market data is loaded once at session start.
-    # Live values start empty and are filled by the listeners below.
-    live_state: LiveMarketState = await initialize_market_state(config)
-
-    print(
-        "Started market session "
-        f"{live_state.market_slug} "
-        f"({live_state.market_window_start} -> {live_state.market_window_end})"
-    )
-
-    # Listeners update LiveMarketState in the background:
-    #   RTDS listener -> current BTC/ETH price
-    #   order book updater -> Up/Down best asks
-    listeners = start_market_listeners(
-        live_state,
-        config,
-        required_feeds,
-        listener_config,
-    )
-
-    try:
-        waiting_reported = False
-
-        # Heartbeat loop:
-        # wait for required live data, freeze a snapshot, evaluate strategy,
-        # then sleep before checking again.
-        while not live_state.is_finished(int(time.time())):
-            missing = live_state.missing_live_feeds(required_feeds)
-            if missing:
-                if not waiting_reported:
-                    labels = ", ".join(feed.value for feed in missing)
-                    print(f"Waiting for live data: {labels}")
-                    waiting_reported = True
-                await asyncio.sleep(evaluate_every_seconds)
-                continue
-
-            waiting_reported = False
-
-            # Snapshot is frozen on purpose: the strategy sees one consistent
-            # view of the market, even while listeners keep updating live_state.
-            snapshot = live_state.create_snapshot(required_feeds)
-            result = strategy.evaluate(snapshot)
-            timestamp = datetime.now().isoformat(timespec="seconds")
-            print(
-                f"[{timestamp}] {result} "
-                f"Current price difference: ${snapshot.price_difference} "
-                f"Price to beat: ${snapshot.price_to_beat}"
-            )
-
-            await asyncio.sleep(evaluate_every_seconds)
-    finally:
-        # Always stop background listeners when this market session ends.
-        await listeners.stop()
-
-
-async def main() -> None:
-    """Parse CLI options, build the strategy, and keep sessions running."""
+def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--market",
@@ -131,33 +39,86 @@ async def main() -> None:
         default=1.0,
         help="How often to refresh Up/Down best asks.",
     )
-    args = parser.parse_args()
-
-    strategy = PolinaStrategy(
-        settings=DEFAULT_POLINA_SETTINGS,
+    parser.add_argument(
+        "--retry-seconds",
+        type=float,
+        default=5.0,
+        help="How long to wait before restarting a failed market session.",
     )
-    listener_config = ListenerConfig(
-        order_book_poll_seconds=args.order_book_poll_seconds,
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        help=(
+            "Place real orders instead of paper trades. Requires .env "
+            "credentials (see auth/setup.py). Fails immediately if "
+            "credentials are missing or invalid -- does not silently fall "
+            "back to paper mode."
+        ),
     )
+    return parser.parse_args()
 
-    # Simple always-on runner for now.
-    # Later this loop can become the session-rule layer:
-    #   15m -> start current market
-    #   5m  -> wait for next market and prepare before start
-    while True:
-        try:
-            await run_market_session(
-                market_key=args.market,
-                strategy=strategy,
-                evaluate_every_seconds=args.evaluate_every_seconds,
-                listener_config=listener_config,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            # A network/API problem should not kill the whole bot during testing.
-            print(f"Market session failed; retrying soon: {exc}")
-            await asyncio.sleep(5)
+
+def build_executor(*, live: bool) -> TradeExecutor:
+    if not live:
+        return PaperExecutor()
+
+    credentials = load_credentials(".env")
+    client = build_client(credentials)
+    return LiveExecutor(client, DEFAULT_TRADING_SETTINGS.max_live_trade_usd)
+
+
+async def main() -> None:
+    """Parse CLI options, build dependencies, and start the bot loop."""
+    configure_logging()
+    args = parse_args()
+
+    # Must happen before anything touches trade_history -- see
+    # bot/process_lock.py for why a second concurrent instance is
+    # dangerous, not just wasteful.
+    lock = ProcessLock()
+    try:
+        lock.acquire()
+    except BotAlreadyRunningError as exc:
+        log_trade_event(str(exc), event="startup_blocked", level=logging.ERROR)
+        raise SystemExit(1) from exc
+
+    try:
+        strategy = PolinaStrategy(settings=DEFAULT_POLINA_SETTINGS)
+        listener_config = ListenerConfig(
+            order_book_poll_seconds=args.order_book_poll_seconds,
+        )
+        executor = build_executor(live=args.live)
+
+        # Persisted ledger -- Stats tab only (see trading/trade_history.py).
+        trade_history = load_trade_history()
+
+        # In-memory only -- what a history-reading strategy would read (see
+        # trading/outcome_catalog.py). bot/loop.py only ever feeds this for
+        # a strategy that actually declares LiveFeed.MARKET_HISTORY (same
+        # required_live_feeds mechanism every other data need goes
+        # through) -- PolinaStrategy does, though its own evaluate() never
+        # reads market_history, so this just turns on the catalog-feeding/
+        # logging side channel without changing its trading decisions. On
+        # startup, bot/loop.py also does a one-time Gamma backfill (see
+        # trading/outcome_backfill.py) before this builds up further from
+        # our own anchor-price captures as sessions run.
+        config = get_market_config(args.market)
+        outcome_catalog = OutcomeCatalog(
+            market_key=config.key, window_seconds=config.window_seconds
+        )
+
+        await run_bot_loop(
+            market_key=args.market,
+            strategy=strategy,
+            evaluate_every_seconds=args.evaluate_every_seconds,
+            listener_config=listener_config,
+            executor=executor,
+            trade_history=trade_history,
+            outcome_catalog=outcome_catalog,
+            retry_seconds=args.retry_seconds,
+        )
+    finally:
+        lock.release()
 
 
 if __name__ == "__main__":

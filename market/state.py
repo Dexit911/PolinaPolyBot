@@ -1,10 +1,11 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from collections.abc import Iterable
 from typing import Optional
 import time
 
 from market.live_feeds import DEFAULT_LIVE_FEEDS, LiveFeed
+from strategies.types import Outcome
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,28 @@ class MarketSnapshot:
     down_price_timestamp_ms: Optional[int]
 
     captured_at_ms: int
+
+    # Resolved outcomes of recent past sessions, oldest first, e.g.
+    # (Outcome.DOWN, Outcome.DOWN, Outcome.UP) -- sourced once per window
+    # from trading/outcome_catalog/catalog.py's in-memory OutcomeCatalog (see bot/
+    # session.py::run_market_session), not continuously updated like the
+    # live feeds above -- it's set once at window start and doesn't change
+    # intra-window. Only present for strategies that declare LiveFeed.
+    # MARKET_HISTORY in required_live_feeds; everyone else just never reads
+    # this field. Empty if there's no history yet.
+    market_history: tuple[Outcome, ...] = ()
+
+    @property
+    def has_price_difference(self) -> bool:
+        """Whether price_difference below is safe to read.
+
+        Only true for strategies that requested LiveFeed.CURRENT_PRICE.
+        Generic orchestration code that runs for *any* strategy (bot/
+        session.py's heartbeat logging, bot/diagnostics.py) checks this
+        before ever touching price_difference, instead of each re-deriving
+        the same "is current_price there" check inline.
+        """
+        return self.current_price is not None
 
     @property
     def price_difference(self) -> Decimal:
@@ -58,6 +81,11 @@ class LiveMarketState:
     current_price_timestamp_ms: Optional[int] = None
     up_price_timestamp_ms: Optional[int] = None
     down_price_timestamp_ms: Optional[int] = None
+
+    # See MarketSnapshot.market_history above -- set once when this state
+    # is built (bot/session.py::run_market_session), not updated by any
+    # listener.
+    market_history: tuple[Outcome, ...] = field(default_factory=tuple)
 
     def __str__(self) -> str:
         return (
@@ -91,7 +119,18 @@ class LiveMarketState:
         self.down_best_ask = price
         self.down_price_timestamp_ms = timestamp_ms
 
+    def update_market_history(self, history: tuple[Outcome, ...]) -> None:
+        self.market_history = history
+
     def missing_live_feeds(self, required_feeds: Iterable[LiveFeed] = DEFAULT_LIVE_FEEDS) -> list[LiveFeed]:
+        """Return feeds that have never been reported by a listener yet.
+
+        Note up_best_ask/down_best_ask are allowed to be None even once a
+        feed is no longer "missing": an order book can legitimately have no
+        asks (e.g. a side trading near 100%), which is real data, not an
+        absence of data. Only the timestamp (has a poll ever come back at
+        all) determines whether that feed is still missing.
+        """
         missing: list[LiveFeed] = []
         required = set(required_feeds)
 
@@ -100,14 +139,10 @@ class LiveMarketState:
         ):
             missing.append(LiveFeed.CURRENT_PRICE)
 
-        if LiveFeed.UP_BEST_ASK in required and (
-            self.up_best_ask is None or self.up_price_timestamp_ms is None
-        ):
+        if LiveFeed.UP_BEST_ASK in required and self.up_price_timestamp_ms is None:
             missing.append(LiveFeed.UP_BEST_ASK)
 
-        if LiveFeed.DOWN_BEST_ASK in required and (
-            self.down_best_ask is None or self.down_price_timestamp_ms is None
-        ):
+        if LiveFeed.DOWN_BEST_ASK in required and self.down_price_timestamp_ms is None:
             missing.append(LiveFeed.DOWN_BEST_ASK)
 
         return missing
@@ -140,6 +175,7 @@ class LiveMarketState:
             up_price_timestamp_ms=self.up_price_timestamp_ms,
             down_price_timestamp_ms=self.down_price_timestamp_ms,
             captured_at_ms=time.time_ns() // 1_000_000,
+            market_history=self.market_history,
         )
 
     def is_finished(self, current_unix: int) -> bool:

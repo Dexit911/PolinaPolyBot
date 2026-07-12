@@ -1,0 +1,155 @@
+"""Best-effort Russian translation of the bot subprocess's log output.
+
+This is a pure text transformation applied to lines already printed by the
+subprocess (see ui/bot_process.py) -- it never touches bot/logging_setup.py
+or any of the log_trade_event()/logger.*() call sites that generate the
+original English text. It works by pattern-matching the small, known set
+of message shapes those call sites produce (enumerated by reading every
+log_trade_event/logger.info/logger.exception call in bot/, trading/, and
+market/listeners.py) and substituting the static wording while preserving
+embedded dynamic values (prices, timestamps, slugs) untouched.
+
+Coverage is deliberately bounded, not exhaustive: anything that doesn't
+match a known shape -- most notably Python tracebacks from an uncaught
+exception -- passes through in English rather than being guessed at. If
+the bot's log wording changes later, this simply stops matching those
+lines (they fall back to English) rather than producing something wrong.
+"""
+
+from __future__ import annotations
+
+import re
+
+_PREFIX = re.compile(
+    r"^(?P<prefix>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3}\s+\S+\s+\S+:\s)(?P<message>.*)$"
+)
+
+# Whole-message templates: the ENTIRE message after the logging prefix must
+# match for these to apply. Most log_trade_event/RuleResult.reason messages
+# are exactly one of these with nothing else appended.
+_WHOLE_MESSAGE_RULES: list[tuple[re.Pattern[str], str]] = [
+    (
+        re.compile(r"^Started market session (?P<slug>\S+) \((?P<start>-?\d+) -> (?P<end>-?\d+)\) timeframe=(?P<tf>\S+)$"),
+        r"Начата торговая сессия \g<slug> (\g<start> -> \g<end>) таймфрейм=\g<tf>",
+    ),
+    (
+        re.compile(r"^Waiting for next (?P<key>\S+) window boundary at (?P<ts>-?\d+); preparing in (?P<n>\d+)s$"),
+        r"Ожидание следующей границы окна \g<key> в \g<ts>; подготовка через \g<n>с",
+    ),
+    (
+        re.compile(r"^Anchor price captured: (?P<price>[\d.]+) at (?P<ts>-?\d+)$"),
+        r"Опорная цена зафиксирована: \g<price> в \g<ts>",
+    ),
+    (
+        re.compile(r"^Waiting for live data: (?P<labels>.+)$"),
+        r"Ожидание рыночных данных: \g<labels>",
+    ),
+    (re.compile(r"^Max trades per session must be greater than 0$"), "Максимум сделок за сессию должен быть больше 0"),
+    (re.compile(r"^Market session is finished$"), "Торговая сессия завершена"),
+    (re.compile(r"^Max trades per session reached$"), "Достигнут максимум сделок за сессию"),
+    (re.compile(r"^Outside active timeframe window$"), "Вне активного окна таймфрейма"),
+    (re.compile(r"^Risk rules disabled$"), "Правила риска отключены"),
+    (re.compile(r"^Risk rules allow trading$"), "Правила риска разрешают торговлю"),
+    (re.compile(r"^Session rules allow heartbeat$"), "Правила сессии разрешают проверку"),
+    (
+        re.compile(r"^Waiting for trading schedule(?P<label> \([^)]*\))? to allow trading again; resumes (?P<resumes>.+)$"),
+        r"Ожидание разрешения по расписанию\g<label> для возобновления торговли; возобновление \g<resumes>",
+    ),
+    (
+        re.compile(r"^Wallet balance \$(?P<bal>[\d.]+) reached the stop floor \$(?P<floor>[\d.]+)$"),
+        r"Баланс кошелька $\g<bal> достиг нижнего предела $\g<floor>",
+    ),
+    (
+        re.compile(r"^Wallet balance \$(?P<bal>[\d.]+) reached the profit target \$(?P<target>[\d.]+)$"),
+        r"Баланс кошелька $\g<bal> достиг целевой прибыли $\g<target>",
+    ),
+    (
+        re.compile(r"^(?P<n>\d+) consecutive losses reached the limit (?P<limit>\d+)$"),
+        r"\g<n> убытков подряд достигли предела \g<limit>",
+    ),
+    (
+        re.compile(r"^Session resolved (?P<outcome>UP|DOWN) \(held (?P<held>UP|DOWN)\); consecutive_losses=(?P<n>\d+)$"),
+        r"Сессия завершилась \g<outcome> (удерживали \g<held>); убытков подряд=\g<n>",
+    ),
+    (re.compile(r"^Paper trade accepted: (?P<order>.+)$"), r"Бумажная сделка принята: \g<order>"),
+    (re.compile(r"^Live order accepted: (?P<resp>.+)$"), r"Реальный ордер принят: \g<resp>"),
+    (re.compile(r"^Live order rejected: (?P<resp>.+)$"), r"Реальный ордер отклонён: \g<resp>"),
+    (re.compile(r"^Order has no amount_usd$"), "У ордера нет amount_usd"),
+    (
+        re.compile(r"^Order amount \$(?P<amt>[\d.]+) exceeds max_live_trade_usd \$(?P<max>[\d.]+)$"),
+        r"Сумма ордера $\g<amt> превышает max_live_trade_usd $\g<max>",
+    ),
+    (re.compile(r"^Balance check failed: (?P<exc>.+)$"), r"Проверка баланса не удалась: \g<exc>"),
+    (
+        re.compile(r"^Insufficient balance: \$(?P<avail>[\d.]+) < \$(?P<need>[\d.]+)$"),
+        r"Недостаточно средств: $\g<avail> < $\g<need>",
+    ),
+    (re.compile(r"^Order failed: (?P<exc>.+)$"), r"Ордер не выполнен: \g<exc>"),
+    (re.compile(r"^Market session failed; retrying soon$"), "Сессия завершилась ошибкой; повтор скоро"),
+    (
+        re.compile(r"^Chainlink listener disconnected; retrying in (?P<n>[\d.]+)s$"),
+        r"Слушатель Chainlink отключился; повтор через \g<n>с",
+    ),
+    (re.compile(r"^Order-book updater failed; retrying next poll$"), "Не удалось обновить стакан; повтор при следующем опросе"),
+]
+
+# Substring fragments: applied in sequence (re.sub) when no whole-message
+# rule matched -- covers the heartbeat line, which concatenates a strategy
+# reason with an optional price-snapshot suffix rather than being one fixed
+# template itself.
+_SUBSTRING_RULES: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"Current price equals the price to beat"), "Текущая цена равна цене для сравнения"),
+    (
+        re.compile(r"Positive difference (?P<diff>-?[\d.]+) has not reached UP threshold (?P<th>-?[\d.]+)"),
+        r"Положительная разница \g<diff> не достигла порога UP \g<th>",
+    ),
+    (
+        re.compile(r"Negative difference (?P<diff>-?[\d.]+) has not reached DOWN threshold -(?P<th>-?[\d.]+)"),
+        r"Отрицательная разница \g<diff> не достигла порога DOWN -\g<th>",
+    ),
+    (re.compile(r"(?P<outcome>UP|DOWN) ask price is not available"), r"Цена продажи \g<outcome> недоступна"),
+    (
+        re.compile(
+            r"(?P<outcome>UP|DOWN) ask price (?P<price>-?[\d.]+) is outside the allowed range "
+            r"\[(?P<lo>-?[\d.]+), (?P<hi>-?[\d.]+)\]"
+        ),
+        r"Цена продажи \g<outcome> \g<price> вне допустимого диапазона [\g<lo>, \g<hi>]",
+    ),
+    (
+        re.compile(r"(?P<outcome>UP|DOWN) entry conditions were met: difference=(?P<diff>-?[\d.]+), ask=(?P<price>-?[\d.]+)"),
+        r"Условия входа \g<outcome> выполнены: разница=\g<diff>, цена=\g<price>",
+    ),
+    (
+        re.compile(r"Current price difference: \$(?P<diff>-?[\d.]+) Price to beat: \$(?P<ptb>-?[\d.]+)"),
+        r"Текущая разница цен: $\g<diff> Цена для сравнения: $\g<ptb>",
+    ),
+    (re.compile(r"\bwaiting_for_data\b"), "ожидание_данных"),
+    (re.compile(r"\bno_trade\b"), "нет_сделки"),
+    (re.compile(r"\btrade_signal\b"), "сигнал_сделки"),
+]
+
+
+def translate_log_line(line: str) -> str:
+    """Best-effort Russian translation of one already-printed log line.
+
+    Lines that don't start with the standard logging prefix (e.g. a
+    traceback's continuation lines) or don't match any known message shape
+    are returned unchanged.
+    """
+    match = _PREFIX.match(line)
+    if match is None:
+        return line
+
+    prefix = match.group("prefix")
+    message = match.group("message")
+
+    for pattern, replacement in _WHOLE_MESSAGE_RULES:
+        whole_match = pattern.match(message)
+        if whole_match is not None:
+            return prefix + whole_match.expand(replacement)
+
+    translated = message
+    for pattern, replacement in _SUBSTRING_RULES:
+        translated = pattern.sub(replacement, translated)
+
+    return prefix + translated

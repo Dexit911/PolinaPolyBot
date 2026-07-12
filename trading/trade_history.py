@@ -1,0 +1,258 @@
+"""Cross-session trade history: one record per finished session, persisted
+to disk, with win/loss/profit-factor stats derived from it on demand.
+
+Separate from RiskState (trading/risk_state.py) on purpose -- that object
+exists to gate whether the loop may start another session (consecutive-
+loss circuit breaker) and never needs to remember individual trades. This
+module has a different job: give a durable, readable history a person (or
+the Tk UI, running in a separate process -- see ui/bot_process.py) can look
+back over and total up. Neither module reads from or writes to the other.
+
+Persisted as one JSON object per line in a .jsonl file so it survives bot
+restarts and can be read by another process without any shared in-memory
+state -- the same reason bot/logging_setup.py's trade log is a plain file.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field, replace
+from decimal import Decimal
+from pathlib import Path
+
+from strategies.types import Outcome
+
+DEFAULT_TRADE_HISTORY_PATH = Path("logs") / "trade_history.jsonl"
+
+
+@dataclass(frozen=True, slots=True)
+class SessionRecord:
+    """One finished market session -- traded or not.
+
+    traded=False sessions carry no entry/outcome fields; they only count
+    toward sessions_seen (e.g. the strategy saw no signal, or session
+    rules blocked it). This is what lets "how many sessions ran" and "how
+    many actually traded" be two different, both-derivable numbers.
+    """
+
+    market_slug: str
+    resolved_at_ms: int
+    traded: bool
+    outcome_held: Outcome | None = None
+    resolved_outcome: Outcome | None = None
+    won: bool | None = None
+    entry_price: Decimal | None = None
+    amount_usd: Decimal | None = None
+    pnl_usd: Decimal | None = None
+
+    def to_json_dict(self) -> dict[str, object]:
+        return {
+            "market_slug": self.market_slug,
+            "resolved_at_ms": self.resolved_at_ms,
+            "traded": self.traded,
+            "outcome_held": self.outcome_held.value if self.outcome_held else None,
+            "resolved_outcome": (
+                self.resolved_outcome.value if self.resolved_outcome else None
+            ),
+            "won": self.won,
+            "entry_price": str(self.entry_price) if self.entry_price is not None else None,
+            "amount_usd": str(self.amount_usd) if self.amount_usd is not None else None,
+            "pnl_usd": str(self.pnl_usd) if self.pnl_usd is not None else None,
+        }
+
+    @staticmethod
+    def from_json_dict(data: dict[str, object]) -> "SessionRecord":
+        def _decimal(key: str) -> Decimal | None:
+            value = data.get(key)
+            return None if value is None else Decimal(str(value))
+
+        outcome_held = data.get("outcome_held")
+        resolved_outcome = data.get("resolved_outcome")
+        return SessionRecord(
+            market_slug=str(data["market_slug"]),
+            resolved_at_ms=int(data["resolved_at_ms"]),
+            traded=bool(data["traded"]),
+            outcome_held=Outcome(outcome_held) if outcome_held else None,
+            resolved_outcome=Outcome(resolved_outcome) if resolved_outcome else None,
+            won=data.get("won"),
+            entry_price=_decimal("entry_price"),
+            amount_usd=_decimal("amount_usd"),
+            pnl_usd=_decimal("pnl_usd"),
+        )
+
+
+def compute_pnl_usd(*, entry_price: Decimal, amount_usd: Decimal, won: bool) -> Decimal:
+    """Estimate P&L for one binary-outcome share purchase.
+
+    A winning share redeems for $1; a losing share redeems for $0. Buying
+    amount_usd worth of shares at entry_price gets amount_usd/entry_price
+    shares, so a win nets amount_usd * (1/entry_price - 1); a loss forfeits
+    the whole stake. Same approximation caveat as entry_price itself (see
+    trading/session_state.py::EntryContext) -- based on the requested
+    price, not a confirmed fill.
+    """
+    if not won:
+        return -amount_usd
+    if entry_price <= 0:
+        return -amount_usd
+    return amount_usd * (Decimal(1) / entry_price - Decimal(1))
+
+
+@dataclass(slots=True)
+class TradeHistory:
+    """All finished sessions seen so far, plus stats derived from them.
+
+    Stats are computed fresh from `records` every time they're read --
+    nothing is cached or kept in sync separately, so there's only ever one
+    source of truth (the list itself).
+    """
+
+    records: list[SessionRecord] = field(default_factory=list)
+
+    @property
+    def sessions_seen(self) -> int:
+        return len(self.records)
+
+    @property
+    def trades_placed(self) -> int:
+        return sum(1 for r in self.records if r.traded)
+
+    @property
+    def win_count(self) -> int:
+        return sum(1 for r in self.records if r.won is True)
+
+    @property
+    def loss_count(self) -> int:
+        return sum(1 for r in self.records if r.won is False)
+
+    @property
+    def win_rate(self) -> Decimal | None:
+        traded = self.trades_placed
+        return None if traded == 0 else Decimal(self.win_count) / Decimal(traded)
+
+    @property
+    def total_pnl_usd(self) -> Decimal:
+        return sum(
+            (r.pnl_usd for r in self.records if r.pnl_usd is not None), Decimal(0)
+        )
+
+    @property
+    def profit_factor(self) -> Decimal | None:
+        """Gross profit / gross loss across all resolved trades.
+
+        None when there are no losses yet (undefined ratio) -- callers
+        should display that as "n/a", not infinity or zero.
+        """
+        gross_profit = sum(
+            (r.pnl_usd for r in self.records if r.pnl_usd is not None and r.pnl_usd > 0),
+            Decimal(0),
+        )
+        gross_loss = sum(
+            (-r.pnl_usd for r in self.records if r.pnl_usd is not None and r.pnl_usd < 0),
+            Decimal(0),
+        )
+        return None if gross_loss == 0 else gross_profit / gross_loss
+
+    def add(self, record: SessionRecord, *, path: Path = DEFAULT_TRADE_HISTORY_PATH) -> None:
+        self.records.append(record)
+        append_session_record(record, path=path)
+
+
+def load_trade_history(path: Path = DEFAULT_TRADE_HISTORY_PATH) -> TradeHistory:
+    """Load all previously recorded sessions from disk, if any.
+
+    Corrupt or unreadable lines are skipped rather than failing the whole
+    load -- one bad line (e.g. a truncated write from a hard-killed
+    process) shouldn't erase the rest of the history.
+    """
+    if not path.exists():
+        return TradeHistory()
+
+    records: list[SessionRecord] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            records.append(SessionRecord.from_json_dict(json.loads(stripped)))
+        except (json.JSONDecodeError, KeyError, ValueError, TypeError):
+            continue
+    return TradeHistory(records=records)
+
+
+def append_session_record(
+    record: SessionRecord, *, path: Path = DEFAULT_TRADE_HISTORY_PATH
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record.to_json_dict()) + "\n")
+
+
+def clear_trade_history(path: Path = DEFAULT_TRADE_HISTORY_PATH) -> None:
+    """Delete all recorded history (the Stats tab's Clear button)."""
+    if path.exists():
+        path.unlink()
+
+
+def _rewrite_ledger(records: list[SessionRecord], path: Path) -> None:
+    """Atomically replace the whole ledger file with `records`.
+
+    Used by update_resolved_outcome() below -- there's no way to edit one
+    line of a JSONL file in place, so this is the atomic temp-file-then-
+    replace sequence (same one ui/config_writer.py::write_config_file
+    uses). Only ever called from a once-per-loop-iteration path, never a
+    hot one.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    with tmp_path.open("w", encoding="utf-8") as handle:
+        for record in records:
+            handle.write(json.dumps(record.to_json_dict()) + "\n")
+    tmp_path.replace(path)
+
+
+def pending_market_slugs(history: TradeHistory) -> list[str]:
+    """Sessions recorded without a confirmed outcome yet -- Gamma hadn't
+    settled the market at the time (see trading/outcome_resolution.py).
+    For trading/pending_resolution.py to retry, not a guess.
+    """
+    return [r.market_slug for r in history.records if r.resolved_outcome is None]
+
+
+def update_resolved_outcome(
+    history: TradeHistory,
+    market_slug: str,
+    resolved_outcome: Outcome,
+    *,
+    path: Path = DEFAULT_TRADE_HISTORY_PATH,
+) -> None:
+    """Fill in a previously-pending session's now-confirmed real outcome
+    (see trading/pending_resolution.py), recomputing won/pnl_usd if a trade
+    was placed that session. No-op if market_slug isn't pending (already
+    resolved, or not in the ledger at all).
+    """
+    updated_records: list[SessionRecord] = []
+    changed = False
+
+    for record in history.records:
+        if record.market_slug != market_slug or record.resolved_outcome is not None:
+            updated_records.append(record)
+            continue
+
+        won = None if record.outcome_held is None else resolved_outcome == record.outcome_held
+        pnl_usd = None
+        if won is not None and record.entry_price is not None and record.amount_usd is not None:
+            pnl_usd = compute_pnl_usd(
+                entry_price=record.entry_price, amount_usd=record.amount_usd, won=won
+            )
+
+        updated_records.append(
+            replace(record, resolved_outcome=resolved_outcome, won=won, pnl_usd=pnl_usd)
+        )
+        changed = True
+
+    if not changed:
+        return
+
+    history.records = updated_records
+    _rewrite_ledger(history.records, path)

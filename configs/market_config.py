@@ -1,19 +1,41 @@
 from dataclasses import dataclass
 
+from configs.timeframe_config import get_timeframe_config
+
 
 @dataclass(frozen=True, slots=True)
 class MarketConfig:
     key: str
     symbol: str
     rtds_symbol: str
-    window_seconds: int
+    timeframe_key: str
     slug_template: str
     price_variant: str
     max_lookup_attempts: int = 10
     lookup_retry_seconds: float = 0.35
 
+    @property
+    def window_seconds(self) -> int:
+        return get_timeframe_config(self.timeframe_key).window_seconds
+
     def slug_for_start(self, start_ts: int) -> str:
         return self.slug_template.format(start_ts=start_ts)
+
+    def start_ts_for_slug(self, slug: str) -> int | None:
+        """Reverse of slug_for_start() -- the start_ts a slug was built
+        from, or None if it doesn't match this market's template at all
+        (e.g. it belongs to a different configured market). Used by
+        trading/pending_resolution.py to check whether a pending ledger
+        record belongs to the currently active market before notifying
+        the running strategy about it.
+        """
+        prefix = self.slug_template.split("{", 1)[0]
+        if not slug.startswith(prefix):
+            return None
+        try:
+            return int(slug[len(prefix):])
+        except ValueError:
+            return None
 
 
 MARKET_CONFIGS: dict[str, MarketConfig] = {
@@ -21,7 +43,7 @@ MARKET_CONFIGS: dict[str, MarketConfig] = {
         key="btc-15m",
         symbol="BTC",
         rtds_symbol="btc/usd",
-        window_seconds=15 * 60,
+        timeframe_key="15m",
         slug_template="btc-updown-15m-{start_ts}",
         price_variant="fifteen",
     ),
@@ -29,7 +51,7 @@ MARKET_CONFIGS: dict[str, MarketConfig] = {
         key="eth-15m",
         symbol="ETH",
         rtds_symbol="eth/usd",
-        window_seconds=15 * 60,
+        timeframe_key="15m",
         slug_template="eth-updown-15m-{start_ts}",
         price_variant="fifteen",
     ),
@@ -37,13 +59,13 @@ MARKET_CONFIGS: dict[str, MarketConfig] = {
         key="btc-5m",
         symbol="BTC",
         rtds_symbol="btc/usd",
-        window_seconds=5 * 60,
+        timeframe_key="5m",
         slug_template="btc-updown-5m-{start_ts}",
         price_variant="five",
     ),
 }
 
-DEFAULT_MARKET_KEY = "btc-15m"
+DEFAULT_MARKET_KEY = "btc-5m"
 
 def get_market_config(market: str | MarketConfig = DEFAULT_MARKET_KEY) -> MarketConfig:
     if isinstance(market, MarketConfig):
