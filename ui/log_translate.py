@@ -91,6 +91,44 @@ _WHOLE_MESSAGE_RULES: list[tuple[re.Pattern[str], str]] = [
         r"Слушатель Chainlink отключился; повтор через \g<n>с",
     ),
     (re.compile(r"^Order-book updater failed; retrying next poll$"), "Не удалось обновить стакан; повтор при следующем опросе"),
+    (
+        re.compile(r"^Skipping trade: (?P<outcome>UP|DOWN) ask dropped from (?P<from>[\d.]+) to (?P<to>[\d.]+), past buy_slippage (?P<allow>[\d.]+)$"),
+        r"Сделка пропущена: цена \g<outcome> изменилась с \g<from> до \g<to>, превышен допуск buy_slippage \g<allow>",
+    ),
+    (
+        re.compile(r"^Skipping trade: price difference moved from (?P<from>-?[\d.]+) to (?P<to>-?[\d.]+), past price_difference_slippage (?P<allow>[\d.]+)$"),
+        r"Сделка пропущена: разница цен изменилась с \g<from> до \g<to>, превышен допуск price_difference_slippage \g<allow>",
+    ),
+    # trading/pending_resolution.py -- the slow, Gamma-confirmed Stats ledger
+    # path, distinct from the outcome catalog lines below.
+    (
+        re.compile(r"^Stats ledger: (?P<slug>\S+) still awaiting Gamma confirmation \(not the outcome catalog, which already resolved this via RTDS\)$"),
+        r"Статистика: \g<slug> всё ещё ожидает подтверждения Gamma (это не каталог исходов, который уже определил результат через RTDS)",
+    ),
+    (
+        re.compile(r"^Stats ledger: (?P<slug>\S+) confirmed (?P<outcome>UP|DOWN) by Gamma$"),
+        r"Статистика: \g<slug> подтверждён Gamma как \g<outcome>",
+    ),
+    # trading/outcome_catalog/ -- the fast, self-computed catalog (bot/
+    # session.py, bot/loop.py, trading/outcome_catalog/backfill.py). The
+    # trailing UP[rtds]/DOWN[gamma]/ISO-timestamp lists are left as-is,
+    # same "preserve embedded dynamic values" rule as everywhere else.
+    (
+        re.compile(r"^Catalog: outcome computed: (?P<outcome>UP|DOWN) for window ending (?P<iso>.+)$"),
+        r"Каталог: исход вычислен: \g<outcome> для окна, заканчивающегося \g<iso>",
+    ),
+    (
+        re.compile(r"^Catalog going into (?P<slug>\S+): (?P<list>.+)$"),
+        r"Каталог перед началом \g<slug>: \g<list>",
+    ),
+    (
+        re.compile(r"^Catalog: startup backfill, (?P<slug>\S+) not resolved by Gamma yet, retrying \(attempt (?P<n>\d+)\)$"),
+        r"Каталог: начальная загрузка, \g<slug> ещё не подтверждён Gamma, повтор (попытка \g<n>)",
+    ),
+    (
+        re.compile(r"^Catalog: startup Gamma backfill complete for (?P<key>\S+): (?P<list>.+)$"),
+        r"Каталог: начальная загрузка Gamma завершена для \g<key>: \g<list>",
+    ),
 ]
 
 # Substring fragments: applied in sequence (re.sub) when no whole-message
@@ -126,6 +164,45 @@ _SUBSTRING_RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bwaiting_for_data\b"), "ожидание_данных"),
     (re.compile(r"\bno_trade\b"), "нет_сделки"),
     (re.compile(r"\btrade_signal\b"), "сигнал_сделки"),
+    # strategies/candle_streak.py -- substring, not whole-message, since
+    # _pending_age_warning() prepends a WARNING sentence in front of one
+    # of these on a late-confirmed bet, making the full line a composite
+    # rather than one of these verbatim.
+    (
+        re.compile(
+            r"WARNING: pending bet placed (?P<sec>\d+)s ago \(normally ~(?P<norm>\d+)s\) -- "
+            r"check whether the market/exchange is having issues\."
+        ),
+        r"ПРЕДУПРЕЖДЕНИЕ: ставка ожидает подтверждения \g<sec>с (обычно ~\g<norm>с) -- "
+        r"проверьте, нет ли проблем на рынке/бирже.",
+    ),
+    (
+        re.compile(r"(?P<n>\d+)-streak of (?P<outcome>UP|DOWN) detected, betting (?P<dir>UP|DOWN) \$(?P<amt>[\d.]+)"),
+        r"Обнаружена серия из \g<n> (\g<outcome>), ставка \g<dir> $\g<amt>",
+    ),
+    (
+        re.compile(r"Loss #(?P<n>\d+), doubling to (?P<dir>UP|DOWN) \$(?P<amt>[\d.]+)"),
+        r"Убыток №\g<n>, удвоение до \g<dir> $\g<amt>",
+    ),
+    (
+        re.compile(r"Streak bet won: banked \$(?P<profit>-?[\d.]+), cumulative profit \$(?P<cum>-?[\d.]+)"),
+        r"Ставка на серию выиграна: зачислено $\g<profit>, накопленная прибыль $\g<cum>",
+    ),
+    (
+        re.compile(r"Recovery cap \((?P<n>\d+) doublings\) reached -- giving up"),
+        r"Достигнут предел восстановления (\g<n> удвоений) -- отказ от продолжения",
+    ),
+    (
+        re.compile(r"Previous window's outcome is unknown \(gap\) -- giving up"),
+        "Результат предыдущего окна неизвестен (пропуск) -- отказ от продолжения",
+    ),
+    (
+        re.compile(r"Waiting for history to confirm the previous bet's result"),
+        "Ожидание истории для подтверждения результата предыдущей ставки",
+    ),
+    (re.compile(r"Not enough history for a streak yet"), "Пока недостаточно истории для серии"),
+    (re.compile(r"No streak detected"), "Серия не обнаружена"),
+    (re.compile(r"Already acted this session"), "В этой сессии уже было действие"),
 ]
 
 
