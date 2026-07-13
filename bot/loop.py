@@ -1,3 +1,4 @@
+
 """Always-on bot loop.
 
 The loop only decides when to start another market session. It does not evaluate
@@ -8,13 +9,14 @@ import asyncio
 import contextlib
 import logging
 import time
+import uuid
 from decimal import Decimal
+from pathlib import Path
 
 from bot.heartbeat import strategy_live_feeds, strategy_requires_boundary_prep
 from bot.logging_setup import log_outcome_event, log_trade_event
 from bot.session import initialize_market_state, run_market_session
 from configs.market_config import get_market_config
-from configs.risk_config import DEFAULT_RISK_SETTINGS
 from configs.timeframe_config import get_timeframe_config
 from market.api import et_iso_from_seconds
 from market.listeners import ListenerConfig
@@ -23,13 +25,19 @@ from market.state import LiveMarketState
 from strategies.base import BaseStrategy
 from strategies.types import Outcome
 from trading.execution import TradeExecutor
+from trading.funds import BalanceService, TradingSlotArbiter
 from trading.outcome_catalog import OutcomeCatalog, backfill_outcome_catalog
-from trading.outcome_catalog.ui_snapshot import save_outcome_catalog_snapshot
+from trading.outcome_catalog.ui_snapshot import (
+    DEFAULT_OUTCOME_SNAPSHOT_PATH,
+    save_outcome_catalog_snapshot,
+)
 from trading.outcome_resolution import resolve_session_outcome
 from trading.pending_resolution import retry_pending_resolutions
-from trading.risk_rules import check_risk_rules, update_risk_state_after_session
+from trading.risk_rules import check_loss_limit, update_risk_state_after_session
 from trading.risk_state import RiskState
+from trading.schedule import ScheduleConfig
 from trading.session_state import SessionState
+from trading.settings import TradingSettings
 from trading.trade_history import SessionRecord, TradeHistory, compute_pnl_usd
 
 logger = logging.getLogger(__name__)
@@ -44,7 +52,15 @@ async def run_bot_loop(
     executor: TradeExecutor,
     trade_history: TradeHistory,
     outcome_catalog: OutcomeCatalog,
+    arbiter: TradingSlotArbiter,
+    balance_service: BalanceService,
+    bot_id: str,
     retry_seconds: float = 5.0,
+    strategy_key: str | None = None,
+    max_consecutive_losses: int | None = None,
+    trading_settings: TradingSettings | None = None,
+    schedule: ScheduleConfig | None = None,
+    snapshot_path: Path | None = None,
 ) -> None:
     """Keep starting market sessions until the process is cancelled.
 
@@ -58,13 +74,26 @@ async def run_bot_loop(
     window would usually already be gone -- so preparation for the next
     session starts in the background as soon as the current one starts,
     not after it ends.
+
+    bot_id/strategy_key/trading_settings/schedule/snapshot_path identify
+    and configure this bot instance in a multi-bot process (see trading/
+    instances.py) -- all default to None/singletons, reproducing today's
+    single-bot behavior for main.py's CLI-override path. bot_id also
+    becomes part of every SessionRecord this loop appends, so the ledger
+    (shared across bots) can tell whose session was whose.
+
+    arbiter/balance_service are shared across every bot in the process
+    (see trading/funds.py) -- this loop only ever calls them, it never
+    constructs them. max_consecutive_losses is this bot's own circuit-
+    breaker limit (RiskState itself stays per-bot, created fresh below);
+    the wallet floor/ceiling that used to live in this same check is now
+    global, via balance_service.check_global_risk().
     """
     if retry_seconds <= 0:
         raise ValueError("retry_seconds must be greater than 0")
 
     config = get_market_config(market_key)
     timeframe = get_timeframe_config(config.timeframe_key)
-    risk_settings = DEFAULT_RISK_SETTINGS
     risk_state = RiskState()
 
     # Only strategies that declare LiveFeed.MARKET_HISTORY get anything
@@ -95,12 +124,16 @@ async def run_bot_loop(
     while True:
         # Risk circuit breaker: checked once per session-start attempt, not
         # per heartbeat -- see trading/risk_rules.py for why this is a
-        # separate, coarser layer from trading/session_rules.py.
-        current_balance = await executor.get_balance_usd()
-        risk_check = check_risk_rules(
-            risk_state=risk_state,
-            settings=risk_settings,
-            current_balance_usd=current_balance,
+        # separate, coarser layer from trading/session_rules.py. Two
+        # independent checks, in the same order as the single combined
+        # function this replaced: the shared wallet's floor/ceiling first
+        # (global, via balance_service's cached balance), then this bot's
+        # own consecutive-loss streak.
+        wallet_check = await balance_service.check_global_risk()
+        risk_check = (
+            wallet_check
+            if not wallet_check.allowed
+            else check_loss_limit(risk_state, max_consecutive_losses)
         )
         if not risk_check.allowed:
             if risk_check.reason != last_risk_block_reason:
@@ -127,6 +160,7 @@ async def run_bot_loop(
         # price captures (see bot/session.py::initialize_market_state).
         await retry_pending_resolutions(
             trade_history,
+            bot_id=bot_id,
             strategy=strategy,
             market_key=market_key,
         )
@@ -139,6 +173,7 @@ async def run_bot_loop(
                     listener_config=listener_config,
                     outcome_catalog=outcome_catalog if wants_history else None,
                     require_boundary_prep=strategy_needs_prep,
+                    snapshot_path=snapshot_path,
                 )
 
                 if wants_history and not catalog_backfilled:
@@ -191,6 +226,7 @@ async def run_bot_loop(
                                 most_recent_start_ts=backfilled_entries[-1][0]
                             ),
                             window_seconds=config.window_seconds,
+                            path=snapshot_path or DEFAULT_OUTCOME_SNAPSHOT_PATH,
                         )
 
                     catalog_backfilled = True
@@ -203,6 +239,7 @@ async def run_bot_loop(
                         listener_config=listener_config,
                         outcome_catalog=outcome_catalog if wants_history else None,
                         require_boundary_prep=strategy_needs_prep,
+                        snapshot_path=snapshot_path,
                     ),
                     name=f"{market_key} next-window prep",
                 )
@@ -215,6 +252,12 @@ async def run_bot_loop(
                 executor=executor,
                 live_state=live_state,
                 outcome_catalog=outcome_catalog,
+                arbiter=arbiter,
+                balance_service=balance_service,
+                bot_id=bot_id,
+                trading_settings=trading_settings,
+                schedule=schedule,
+                snapshot_path=snapshot_path,
             )
 
             resolved_outcome = await resolve_session_outcome(
@@ -235,6 +278,9 @@ async def run_bot_loop(
                 resolved_outcome=resolved_outcome,
                 won=won,
                 profit_usd=profit_usd,
+                bot_id=bot_id,
+                strategy_key=strategy_key,
+                market_key=market_key,
             )
 
             note = strategy.on_session_resolved(
@@ -250,6 +296,15 @@ async def run_bot_loop(
             )
             if note is not None:
                 log_trade_event(note, event="strategy_state", reason=note)
+
+            # Give up the shared trading slot once this bot's own cycle is
+            # actually done (see strategies/base.py::BaseStrategy.
+            # has_open_trade_cycle) -- a no-op if this bot never held it
+            # (a blocked bot's session always ends here too). A strategy
+            # still mid-recovery (e.g. CandleStreak doubling) keeps the
+            # slot into its next session instead.
+            if arbiter.holder_id() == bot_id and not strategy.has_open_trade_cycle:
+                await arbiter.release(bot_id)
 
             live_state = await next_state_task if next_state_task is not None else None
 
@@ -298,6 +353,9 @@ def _record_session_history(
     resolved_outcome: Outcome | None,
     won: bool | None,
     profit_usd: Decimal | None,
+    bot_id: str | None,
+    strategy_key: str | None,
+    market_key: str,
 ) -> None:
     """Append one SessionRecord for the session that just ended -- every
     session, traded or not, so the Stats tab can show "how many sessions
@@ -306,7 +364,12 @@ def _record_session_history(
     Independent of update_risk_state_after_session() above -- neither reads
     the other's state. Both just happen to share the same resolved_outcome,
     from trading/outcome_resolution.py, computed once by the caller.
+
+    Every record gets a fresh record_id -- see trading/trade_history.py's
+    SessionRecord docstring for why update_resolved_outcome() matches on
+    this rather than market_slug once bot identity exists.
     """
+    record_id = uuid.uuid4().hex
     entry = session_state.entry
     if entry is None:
         trade_history.add(
@@ -315,6 +378,10 @@ def _record_session_history(
                 resolved_at_ms=time.time_ns() // 1_000_000,
                 traded=False,
                 resolved_outcome=resolved_outcome,
+                bot_id=bot_id,
+                strategy_key=strategy_key,
+                market_key=market_key,
+                record_id=record_id,
             )
         )
         return
@@ -330,5 +397,9 @@ def _record_session_history(
             entry_price=entry.entry_price,
             amount_usd=entry.amount_usd,
             pnl_usd=profit_usd,
+            bot_id=bot_id,
+            strategy_key=strategy_key,
+            market_key=market_key,
+            record_id=record_id,
         )
     )

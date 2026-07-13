@@ -33,6 +33,16 @@ from strategies.types import Outcome
 DEFAULT_CANDLE_STREAK_STATE_PATH = Path("logs") / "candle_streak_state.json"
 
 
+def state_path_for_bot(bot_id: str) -> Path:
+    """Per-bot state file -- with several candle_streak bots running in
+    one process (see trading/instances.py), the single shared
+    DEFAULT_CANDLE_STREAK_STATE_PATH would have each bot's writes clobber
+    the others'. Passed straight to CandleStreakStrategy's own
+    state_path= constructor argument.
+    """
+    return Path("logs") / f"candle_streak_state.{bot_id}.json"
+
+
 @dataclass(slots=True)
 class CandleStreakState:
     """Everything CandleStreakStrategy tracks across sessions within one

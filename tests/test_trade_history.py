@@ -11,12 +11,29 @@ and CandleStreak sessions alike.
 from decimal import Decimal
 
 from strategies.types import Outcome
-from trading.trade_history import SessionRecord, TradeHistory
+from trading.trade_history import (
+    SessionRecord,
+    TradeHistory,
+    pending_records,
+    update_resolved_outcome,
+)
 
 
-def _record(*, traded=True, outcome_held=None, resolved_outcome=None, won=None, pnl_usd=None):
+def _record(
+    *,
+    traded=True,
+    outcome_held=None,
+    resolved_outcome=None,
+    won=None,
+    pnl_usd=None,
+    market_slug="btc-updown-5m-1",
+    bot_id=None,
+    strategy_key=None,
+    market_key=None,
+    record_id=None,
+):
     return SessionRecord(
-        market_slug="btc-updown-5m-1",
+        market_slug=market_slug,
         resolved_at_ms=1,
         traded=traded,
         outcome_held=outcome_held,
@@ -25,6 +42,10 @@ def _record(*, traded=True, outcome_held=None, resolved_outcome=None, won=None, 
         entry_price=Decimal("0.5") if traded else None,
         amount_usd=Decimal("5.00") if traded else None,
         pnl_usd=pnl_usd,
+        bot_id=bot_id,
+        strategy_key=strategy_key,
+        market_key=market_key,
+        record_id=record_id,
     )
 
 
@@ -92,3 +113,83 @@ def test_session_record_json_round_trip_preserves_pending_state():
     record = _record(outcome_held=Outcome.DOWN, resolved_outcome=None, won=None, pnl_usd=None)
     restored = SessionRecord.from_json_dict(record.to_json_dict())
     assert restored == record
+
+
+def test_session_record_json_round_trip_preserves_bot_identity():
+    record = _record(
+        outcome_held=Outcome.UP,
+        resolved_outcome=Outcome.UP,
+        won=True,
+        pnl_usd=Decimal("5.00"),
+        bot_id="btc-5m-streak",
+        strategy_key="candle_streak",
+        market_key="btc-5m",
+        record_id="abc123",
+    )
+    restored = SessionRecord.from_json_dict(record.to_json_dict())
+    assert restored == record
+
+
+def test_legacy_json_line_without_identity_fields_loads_with_none():
+    legacy_dict = {
+        "market_slug": "btc-updown-5m-1",
+        "resolved_at_ms": 1,
+        "traded": False,
+        "outcome_held": None,
+        "resolved_outcome": None,
+        "won": None,
+        "entry_price": None,
+        "amount_usd": None,
+        "pnl_usd": None,
+    }
+    restored = SessionRecord.from_json_dict(legacy_dict)
+    assert restored.bot_id is None
+    assert restored.strategy_key is None
+    assert restored.market_key is None
+    assert restored.record_id is None
+
+
+def test_update_resolved_outcome_matches_by_record_id_not_slug(tmp_path):
+    """Two bots trading a same-templated slug (not possible with unique
+    market keys today, but the whole point of record_id is to not depend
+    on that) -- resolving one record_id must not touch the other.
+    """
+    path = tmp_path / "trade_history.jsonl"
+    record_a = _record(
+        outcome_held=Outcome.UP, resolved_outcome=None, bot_id="bot-a", record_id="rec-a"
+    )
+    record_b = _record(
+        outcome_held=Outcome.DOWN, resolved_outcome=None, bot_id="bot-b", record_id="rec-b"
+    )
+    history = TradeHistory(records=[record_a, record_b])
+
+    update_resolved_outcome(history, record_a, Outcome.UP, path=path)
+
+    resolved_a = next(r for r in history.records if r.record_id == "rec-a")
+    still_pending_b = next(r for r in history.records if r.record_id == "rec-b")
+    assert resolved_a.resolved_outcome == Outcome.UP
+    assert resolved_a.won is True
+    assert still_pending_b.resolved_outcome is None
+    assert still_pending_b.won is None
+
+
+def test_update_resolved_outcome_legacy_fallback_matches_by_slug(tmp_path):
+    """A record written before bot identity existed (record_id=None) can
+    only be matched by market_slug -- the legacy behavior this replaces.
+    """
+    path = tmp_path / "trade_history.jsonl"
+    legacy_record = _record(outcome_held=Outcome.UP, resolved_outcome=None, record_id=None)
+    history = TradeHistory(records=[legacy_record])
+
+    update_resolved_outcome(history, legacy_record, Outcome.UP, path=path)
+
+    (resolved,) = history.records
+    assert resolved.resolved_outcome == Outcome.UP
+    assert resolved.won is True
+
+
+def test_pending_records_returns_only_unresolved():
+    pending = _record(resolved_outcome=None)
+    resolved = _record(resolved_outcome=Outcome.UP, won=True, pnl_usd=Decimal("1"))
+    history = TradeHistory(records=[pending, resolved])
+    assert pending_records(history) == [pending]

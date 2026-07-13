@@ -40,6 +40,10 @@ RU: dict[str, str] = {
     "Buy slippage": "Проскальзывание цены покупки",
     "Price difference slippage": "Проскальзывание разницы цен",
     "Could not load {path}: {exc}": "Не удалось загрузить {path}: {exc}",
+    "Streak length": "Длина серии",
+    "Start trade amount (USD)": "Начальная сумма сделки (USD)",
+    "Bet percent (0-1)": "Процент ставки (0-1)",
+    "Max doublings": "Макс. удвоений",
 
     # --- risk tab ---
     "Min wallet balance (USD, blank = off)": "Мин. баланс кошелька (USD, пусто = выкл)",
@@ -163,6 +167,11 @@ RU: dict[str, str] = {
     "Bot exited unexpectedly (code {code}). See log above.": (
         "Бот неожиданно завершился (код {code}). Смотрите лог выше."
     ),
+    "Idle. Start runs every enabled bot in the roster.": (
+        "Ожидание. Запуск включает всех активных ботов в списке."
+    ),
+    "Merged log (all bots)": "Общий лог (все боты)",
+    "(configured bots)": "(настроенные боты)",
 
     # --- credentials tab ---
     "Funder address": "Адрес funder",
@@ -190,6 +199,40 @@ RU: dict[str, str] = {
     "Stop the bot on the Run tab before closing this window.": (
         "Остановите бота на вкладке «Запуск» перед закрытием этого окна."
     ),
+    "Strategy (defaults)": "Стратегия (по умолчанию)",
+    "Risk (global)": "Риск (общий)",
+    "Schedule (default)": "Расписание (по умолчанию)",
+    "Stats (all bots)": "Статистика (все боты)",
+    "Settings": "Настройки",
+    "Logs": "Логи",
+
+    # --- roster ---
+    "Bot": "Бот",
+    "On": "Вкл",
+    "Add...": "Добавить...",
+    "Remove": "Удалить",
+    "Up": "Вверх",
+    "Down": "Вниз",
+    "Double-click a bot to toggle it on/off (takes effect on next Start).": (
+        "Дважды щёлкните бота, чтобы включить/выключить (вступит в силу при следующем запуске)."
+    ),
+    "GLOBAL": "ОБЩЕЕ",
+    "(untagged legacy)": "(без метки, устаревшее)",
+    "Add bot": "Добавить бота",
+    "Bot id": "ID бота",
+    "Add": "Добавить",
+    "Bot id is required.": "Требуется ID бота.",
+    "Bot id {bot_id!r} is already in use.": "ID бота {bot_id!r} уже используется.",
+    "Remove bot": "Удалить бота",
+    "Remove {bot_id} from the manifest? Its own ledger history and log lines "
+    "are kept, just no longer tagged to a configured bot.": (
+        "Удалить {bot_id} из манифеста? Его история сделок и строки лога "
+        "сохранятся, просто больше не будут привязаны к настроенному боту."
+    ),
+
+    # --- bot_tabs ---
+    "Bot {bot_id!r} no longer exists.": "Бот {bot_id!r} больше не существует.",
+    "Strategy settings": "Настройки стратегии",
 
     # --- stats tab ---
     "Stats": "Статистика",

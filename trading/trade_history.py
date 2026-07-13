@@ -33,6 +33,19 @@ class SessionRecord:
     toward sessions_seen (e.g. the strategy saw no signal, or session
     rules blocked it). This is what lets "how many sessions ran" and "how
     many actually traded" be two different, both-derivable numbers.
+
+    bot_id/strategy_key/market_key/record_id identify which bot instance
+    (see trading/instances.py) produced this record, for a multi-bot
+    process sharing one ledger -- e.g. the Stats tab filtering to one
+    bot, or trading/pending_resolution.py only retrying its own bot's
+    pending records. All default to None so a JSONL line written before
+    bot identity existed still loads (see from_json_dict) -- shown as
+    "(untagged)" by the UI, matched only by legacy fallback paths.
+    record_id is a per-record unique id (a bot always fills it in for new
+    records); it's what update_resolved_outcome() matches on so that two
+    bots trading the same-templated slug (impossible today, since markets
+    are unique per bot, but not a given forever) can never resolve each
+    other's rows.
     """
 
     market_slug: str
@@ -44,6 +57,10 @@ class SessionRecord:
     entry_price: Decimal | None = None
     amount_usd: Decimal | None = None
     pnl_usd: Decimal | None = None
+    bot_id: str | None = None
+    strategy_key: str | None = None
+    market_key: str | None = None
+    record_id: str | None = None
 
     def to_json_dict(self) -> dict[str, object]:
         return {
@@ -58,6 +75,10 @@ class SessionRecord:
             "entry_price": str(self.entry_price) if self.entry_price is not None else None,
             "amount_usd": str(self.amount_usd) if self.amount_usd is not None else None,
             "pnl_usd": str(self.pnl_usd) if self.pnl_usd is not None else None,
+            "bot_id": self.bot_id,
+            "strategy_key": self.strategy_key,
+            "market_key": self.market_key,
+            "record_id": self.record_id,
         }
 
     @staticmethod
@@ -65,6 +86,10 @@ class SessionRecord:
         def _decimal(key: str) -> Decimal | None:
             value = data.get(key)
             return None if value is None else Decimal(str(value))
+
+        def _optional_str(key: str) -> str | None:
+            value = data.get(key)
+            return None if value is None else str(value)
 
         outcome_held = data.get("outcome_held")
         resolved_outcome = data.get("resolved_outcome")
@@ -78,6 +103,10 @@ class SessionRecord:
             entry_price=_decimal("entry_price"),
             amount_usd=_decimal("amount_usd"),
             pnl_usd=_decimal("pnl_usd"),
+            bot_id=_optional_str("bot_id"),
+            strategy_key=_optional_str("strategy_key"),
+            market_key=_optional_str("market_key"),
+            record_id=_optional_str("record_id"),
         )
 
 
@@ -217,43 +246,63 @@ def _rewrite_ledger(records: list[SessionRecord], path: Path) -> None:
     tmp_path.replace(path)
 
 
-def pending_market_slugs(history: TradeHistory) -> list[str]:
+def pending_records(history: TradeHistory) -> list[SessionRecord]:
     """Sessions recorded without a confirmed outcome yet -- Gamma hadn't
     settled the market at the time (see trading/outcome_resolution.py).
-    For trading/pending_resolution.py to retry, not a guess.
+    For trading/pending_resolution.py to retry, not a guess. Returns the
+    full record (not just the slug) since a multi-bot process needs
+    record.bot_id to decide which bot should retry it, and update_
+    resolved_outcome() below needs the whole record to match on.
     """
-    return [r.market_slug for r in history.records if r.resolved_outcome is None]
+    return [r for r in history.records if r.resolved_outcome is None]
 
 
 def update_resolved_outcome(
     history: TradeHistory,
-    market_slug: str,
+    record: SessionRecord,
     resolved_outcome: Outcome,
     *,
     path: Path = DEFAULT_TRADE_HISTORY_PATH,
 ) -> None:
     """Fill in a previously-pending session's now-confirmed real outcome
     (see trading/pending_resolution.py), recomputing won/pnl_usd if a trade
-    was placed that session. No-op if market_slug isn't pending (already
-    resolved, or not in the ledger at all).
+    was placed that session. No-op if `record` isn't pending in `history`
+    (already resolved, or not in the ledger at all).
+
+    Matches by record.record_id when it has one -- the only thing that
+    can't collide between two bots trading a same-templated market_slug.
+    A legacy record (from before bot identity existed, record_id is None)
+    is matched by market_slug instead, since that's the only identifier
+    it has; this is a fallback path, not the general case.
     """
+    def _matches(candidate: SessionRecord) -> bool:
+        if candidate.resolved_outcome is not None:
+            return False
+        if record.record_id is not None:
+            return candidate.record_id == record.record_id
+        return candidate.record_id is None and candidate.market_slug == record.market_slug
+
     updated_records: list[SessionRecord] = []
     changed = False
 
-    for record in history.records:
-        if record.market_slug != market_slug or record.resolved_outcome is not None:
-            updated_records.append(record)
+    for candidate in history.records:
+        if not _matches(candidate):
+            updated_records.append(candidate)
             continue
 
-        won = None if record.outcome_held is None else resolved_outcome == record.outcome_held
+        won = (
+            None
+            if candidate.outcome_held is None
+            else resolved_outcome == candidate.outcome_held
+        )
         pnl_usd = None
-        if won is not None and record.entry_price is not None and record.amount_usd is not None:
+        if won is not None and candidate.entry_price is not None and candidate.amount_usd is not None:
             pnl_usd = compute_pnl_usd(
-                entry_price=record.entry_price, amount_usd=record.amount_usd, won=won
+                entry_price=candidate.entry_price, amount_usd=candidate.amount_usd, won=won
             )
 
         updated_records.append(
-            replace(record, resolved_outcome=resolved_outcome, won=won, pnl_usd=pnl_usd)
+            replace(candidate, resolved_outcome=resolved_outcome, won=won, pnl_usd=pnl_usd)
         )
         changed = True
 

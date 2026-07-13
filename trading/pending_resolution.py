@@ -14,10 +14,15 @@ martingale sizer's bookkeeping about its own bet) needs the same answer.
 strategy/market_key are optional so a caller that doesn't have a live
 strategy running yet can still fix up the ledger alone; pass both, as
 bot/loop.py does, to keep the strategy's own state caught up too.
-market_key is matched against each pending slug via configs/market_
-config.py::MarketConfig.start_ts_for_slug -- there's no separate market
-tag stored on SessionRecord, the slug's own template is enough to tell
-which market (if any) it belongs to.
+
+With multiple bots sharing one ledger (see trading/instances.py), a
+pending record only gets retried by the bot it actually belongs to:
+record.bot_id == bot_id when the record carries one, or -- for a legacy
+record written before bot identity existed (bot_id is None) -- the same
+slug-template match this file always used, via configs/market_config.py::
+MarketConfig.start_ts_for_slug. bot_id is optional for the same reason
+strategy/market_key are: a caller with no live bot context can still fix
+up the ledger alone.
 
 Unrelated to trading/outcome_catalog/: that package is fed independently
 -- a one-time Gamma backfill at startup plus this same process's own
@@ -27,33 +32,70 @@ ongoing anchor-price captures (see bot/session.py::initialize_market_state)
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from bot.logging_setup import log_trade_event
 from configs.market_config import get_market_config
 from strategies.base import BaseStrategy
 from trading.outcome_resolution import resolve_session_outcome
 from trading.trade_history import (
+    DEFAULT_TRADE_HISTORY_PATH,
     SessionRecord,
     TradeHistory,
     compute_pnl_usd,
-    pending_market_slugs,
+    pending_records,
     update_resolved_outcome,
 )
+
+# Which still-pending records we've already logged "still awaiting Gamma
+# confirmation" for -- retry_pending_resolutions() runs once per bot/
+# loop.py iteration (i.e. once per session-start attempt), so without this
+# the same line would repeat every iteration until Gamma finally settles
+# it, instead of once. Keyed by record_id (falling back to market_slug
+# for a legacy record with none, see SessionRecord's docstring) -- module-
+# level and process-lifetime, since a record only ever needs logging once
+# and naturally drops out of pending_records() for good once resolved.
+_already_logged_pending: set[str] = set()
+
+
+def _pending_log_key(record: SessionRecord) -> str:
+    return record.record_id or record.market_slug
+
+
+def _belongs_to_this_bot(
+    record: SessionRecord, *, bot_id: str | None, market_key: str | None
+) -> bool:
+    if record.bot_id is not None:
+        return record.bot_id == bot_id
+    # Legacy record (written before bot identity existed) -- the only way
+    # left to tell whether it's this bot's is the slug/market template.
+    if market_key is None:
+        return False
+    return get_market_config(market_key).start_ts_for_slug(record.market_slug) is not None
 
 
 async def retry_pending_resolutions(
     trade_history: TradeHistory,
     *,
+    bot_id: str | None = None,
     strategy: BaseStrategy | None = None,
     market_key: str | None = None,
+    path: Path = DEFAULT_TRADE_HISTORY_PATH,
 ) -> None:
-    """Re-check Gamma for every still-pending session; fix up any that
-    have since resolved. No network calls at all if nothing is pending.
+    """Re-check Gamma for every still-pending session belonging to this
+    bot; fix up any that have since resolved. No network calls at all if
+    nothing of this bot's is pending.
+
+    path is forwarded to update_resolved_outcome() -- same "override the
+    shared default" shape trading/trade_history.py's own TradeHistory.add()
+    already has, so a caller working with an in-memory-only TradeHistory
+    (e.g. a test) never silently rewrites the real ledger file.
     """
-    for market_slug in pending_market_slugs(trade_history):
-        record = _find_record(trade_history, market_slug)
-        if record is None:
+    for record in pending_records(trade_history):
+        if not _belongs_to_this_bot(record, bot_id=bot_id, market_key=market_key):
             continue
 
+        market_slug = record.market_slug
         resolved = await resolve_session_outcome(market_slug=market_slug)
         if resolved is None:
             # Wording is deliberate: this is the stats ledger/real-money
@@ -65,15 +107,23 @@ async def retry_pending_resolutions(
             # logs/trades.log, since both mention "resolved" -- spelling
             # out "stats ledger" here is cheaper than re-explaining the
             # distinction every time it comes up.
-            log_trade_event(
-                f"Stats ledger: {market_slug} still awaiting Gamma confirmation "
-                "(not the outcome catalog, which already resolved this via RTDS)",
-                event="pending_still_unresolved",
-                market_slug=market_slug,
-            )
+            #
+            # Logged once per record (see _already_logged_pending above),
+            # not every loop iteration -- otherwise this repeats once per
+            # session-start attempt until Gamma finally settles it.
+            log_key = _pending_log_key(record)
+            if log_key not in _already_logged_pending:
+                log_trade_event(
+                    f"Stats ledger: {market_slug} still awaiting Gamma confirmation "
+                    "(not the outcome catalog, which already resolved this via RTDS)",
+                    event="pending_still_unresolved",
+                    market_slug=market_slug,
+                )
+                _already_logged_pending.add(log_key)
             continue
 
-        update_resolved_outcome(trade_history, market_slug, resolved)
+        _already_logged_pending.discard(_pending_log_key(record))
+        update_resolved_outcome(trade_history, record, resolved, path=path)
         log_trade_event(
             f"Stats ledger: {market_slug} confirmed {resolved.value.upper()} by Gamma",
             event="pending_resolved",
@@ -81,15 +131,7 @@ async def retry_pending_resolutions(
             resolved_outcome=resolved.value,
         )
 
-        # The strategy notification only makes sense for whichever
-        # market/strategy this process is actually running right now.
-        # start_ts_for_slug returning None means market_slug doesn't match
-        # market_key's own template at all -- a pending record left over
-        # from a different market config -- fixed up in the ledger above
-        # and nothing more.
-        if market_key is None or strategy is None or not record.traded:
-            continue
-        if get_market_config(market_key).start_ts_for_slug(market_slug) is None:
+        if strategy is None or not record.traded:
             continue
 
         won = None if record.outcome_held is None else resolved == record.outcome_held
@@ -107,7 +149,3 @@ async def retry_pending_resolutions(
         )
         if note is not None:
             log_trade_event(note, event="strategy_state", reason=note)
-
-
-def _find_record(trade_history: TradeHistory, market_slug: str) -> SessionRecord | None:
-    return next((r for r in trade_history.records if r.market_slug == market_slug), None)

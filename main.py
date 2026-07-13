@@ -7,15 +7,20 @@ import logging
 from auth.clob_client import build_client
 from auth.credentials import load_credentials
 from bot.logging_setup import configure_logging, log_trade_event
-from bot.loop import run_bot_loop
 from bot.process_lock import BotAlreadyRunningError, ProcessLock
-from configs.market_config import DEFAULT_MARKET_KEY, MARKET_CONFIGS, get_market_config
-from configs.strategy_config import DEFAULT_STRATEGY_KEY
+from bot.supervisor import run_all_bots
+from configs.market_config import MARKET_CONFIGS
+from configs.risk_config import DEFAULT_RISK_SETTINGS
 from configs.trading_config import DEFAULT_TRADING_SETTINGS
 from market.listeners import ListenerConfig
-from strategies.registry import STRATEGY_FACTORIES, build_strategy
+from strategies.registry import STRATEGY_FACTORIES
 from trading.execution import LiveExecutor, PaperExecutor, TradeExecutor
-from trading.outcome_catalog import OutcomeCatalog
+from trading.instances import (
+    BotInstance,
+    default_instance_from_legacy_configs,
+    enabled_instances,
+    validate_instances,
+)
 from trading.trade_history import load_trade_history
 
 
@@ -23,15 +28,19 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--market",
-        default=DEFAULT_MARKET_KEY,
+        default=None,
         choices=sorted(MARKET_CONFIGS),
-        help="Market config key to trade.",
+        help=(
+            "Run a single bot on this market instead of the configured "
+            "multi-bot manifest (configs/instances.py). Passing either "
+            "this or --strategy runs one bot, ignoring the manifest."
+        ),
     )
     parser.add_argument(
         "--strategy",
-        default=DEFAULT_STRATEGY_KEY,
+        default=None,
         choices=sorted(STRATEGY_FACTORIES),
-        help="Strategy to run.",
+        help="Strategy for the single bot started by --market/--strategy.",
     )
     parser.add_argument(
         "--evaluate-every-seconds",
@@ -73,10 +82,36 @@ def build_executor(*, live: bool) -> TradeExecutor:
     return LiveExecutor(client, DEFAULT_TRADING_SETTINGS.max_live_trade_usd)
 
 
+def resolve_instances(args: argparse.Namespace) -> list[BotInstance]:
+    """One code path for 1..N bots: a --market/--strategy CLI override
+    synthesizes a single instance and runs it through the exact same
+    bot/supervisor.py as a real multi-bot manifest (see trading/
+    instances.py::default_instance_from_legacy_configs), and a missing
+    manifest (a pre-migration install; configs/instances.py is only ever
+    created by the UI, see ui/instances_store.py) falls back to the same
+    synthesis with no override at all.
+    """
+    if args.market is not None or args.strategy is not None:
+        instance = default_instance_from_legacy_configs(
+            bot_id="main", market_key=args.market, strategy_key=args.strategy
+        )
+        validate_instances([instance])
+        return [instance]
+
+    try:
+        from configs.instances import BOT_INSTANCES
+    except ImportError:
+        return [default_instance_from_legacy_configs(bot_id="main")]
+
+    return enabled_instances(BOT_INSTANCES)
+
+
 async def main() -> None:
-    """Parse CLI options, build dependencies, and start the bot loop."""
+    """Parse CLI options, build shared dependencies, and run every
+    configured bot instance until the process is cancelled.
+    """
     args = parse_args()
-    configure_logging(strategy_key=args.strategy)
+    configure_logging()
 
     # Must happen before anything touches trade_history -- see
     # bot/process_lock.py for why a second concurrent instance is
@@ -89,39 +124,26 @@ async def main() -> None:
         raise SystemExit(1) from exc
 
     try:
-        strategy = build_strategy(args.strategy)
+        instances = resolve_instances(args)
         listener_config = ListenerConfig(
             order_book_poll_seconds=args.order_book_poll_seconds,
         )
         executor = build_executor(live=args.live)
 
-        # Persisted ledger -- Stats tab only (see trading/trade_history.py).
+        # Persisted ledger, shared across every bot instance -- Stats tab
+        # only (see trading/trade_history.py). Each SessionRecord carries
+        # its own bot_id, so one shared file is safe with one process
+        # writing it (bot/supervisor.py runs every bot on this same event
+        # loop, never a second process).
         trade_history = load_trade_history()
 
-        # In-memory only -- what a history-reading strategy would read (see
-        # trading/outcome_catalog/). bot/loop.py only ever feeds this for
-        # a strategy that actually declares LiveFeed.MARKET_HISTORY (same
-        # required_live_feeds mechanism every other data need goes
-        # through) -- PolinaStrategy declares it but never reads
-        # market_history in evaluate() (just turns on the catalog-feeding/
-        # logging side channel); CandleStreakStrategy actually reads it to
-        # decide every bet. On startup, bot/loop.py also does a one-time
-        # Gamma backfill (see trading/outcome_catalog/backfill.py) before
-        # this builds up further from our own anchor-price captures as
-        # sessions run.
-        config = get_market_config(args.market)
-        outcome_catalog = OutcomeCatalog(
-            market_key=config.key, window_seconds=config.window_seconds
-        )
-
-        await run_bot_loop(
-            market_key=args.market,
-            strategy=strategy,
-            evaluate_every_seconds=args.evaluate_every_seconds,
-            listener_config=listener_config,
+        await run_all_bots(
+            instances,
             executor=executor,
             trade_history=trade_history,
-            outcome_catalog=outcome_catalog,
+            risk_settings=DEFAULT_RISK_SETTINGS,
+            listener_config=listener_config,
+            evaluate_every_seconds=args.evaluate_every_seconds,
             retry_seconds=args.retry_seconds,
         )
     finally:

@@ -31,6 +31,16 @@ from strategies.types import Outcome
 DEFAULT_OUTCOME_SNAPSHOT_PATH = Path("logs") / "outcome_catalog_snapshot.json"
 
 
+def snapshot_path_for_bot(bot_id: str) -> Path:
+    """Per-bot snapshot file -- with several bots each running their own
+    market/catalog (see trading/instances.py), a single shared
+    DEFAULT_OUTCOME_SNAPSHOT_PATH would have each bot's writes clobber the
+    others'. Callers pass the result straight through to save/load's own
+    path= parameter; nothing here changes the file's shape.
+    """
+    return Path("logs") / f"outcome_catalog_snapshot.{bot_id}.json"
+
+
 def save_outcome_catalog_snapshot(
     entries: Sequence[tuple[int, Outcome]] | Sequence[tuple[int, Outcome, object]],
     *,

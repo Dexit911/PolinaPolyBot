@@ -143,6 +143,17 @@ class CandleStreakStrategy(BaseStrategy):
         self._last_evaluated_slug: str | None = None
 
     @property
+    def has_open_trade_cycle(self) -> bool:
+        """True from the moment a bet goes out (_place_bet) until it's
+        banked as a win or the recovery cap is hit (_reset_to_idle, called
+        by both _bank_win and _give_up) -- exactly the window bot/loop.py
+        must keep this bot holding the shared trading slot for, since
+        interrupting a martingale mid-recovery would lock in its losses
+        (see trading/funds.py::TradingSlotArbiter's no-preemption rule).
+        """
+        return self._pending_direction is not None
+
+    @property
     def required_history_depth(self) -> int:
         return self.settings.streak_length
 

@@ -53,9 +53,11 @@ async def _resolve_with_retry(slug: str, *, retry_poll_seconds: float) -> Outcom
     multiple retry cycles). Every older window here is already well in
     the past and settles on the first attempt.
 
-    Deliberately never gives up -- see module docstring. Logs each retry
-    so a slow settlement is visible in logs/outcomes.log rather than
-    looking like a silent hang.
+    Deliberately never gives up -- see module docstring. Logs once, on the
+    first retry, so a slow settlement is visible in logs/outcomes.log
+    rather than looking like a silent hang -- not on every subsequent
+    attempt, which just spammed one line per retry_poll_seconds for
+    however long Gamma took.
     """
     attempt = 0
     while True:
@@ -63,13 +65,14 @@ async def _resolve_with_retry(slug: str, *, retry_poll_seconds: float) -> Outcom
         if outcome is not None:
             return outcome
         attempt += 1
-        log_outcome_event(
-            f"Catalog: startup backfill, {slug} not resolved by Gamma yet, "
-            f"retrying (attempt {attempt})",
-            event="backfill_waiting",
-            market_slug=slug,
-            attempt=attempt,
-        )
+        if attempt == 1:
+            log_outcome_event(
+                f"Catalog: startup backfill, {slug} not resolved by Gamma yet, "
+                "still waiting",
+                event="backfill_waiting",
+                market_slug=slug,
+                attempt=attempt,
+            )
         await asyncio.sleep(retry_poll_seconds)
 
 
@@ -79,7 +82,7 @@ async def backfill_outcome_catalog(
     *,
     before_start_ts: int,
     count: int = 15,
-    retry_poll_seconds: float = 5.0,
+    retry_poll_seconds: float = 15.0,
 ) -> tuple[tuple[int, Outcome], ...]:
     """Seed `catalog` with Polymarket's own settled outcomes for the
     `count` windows immediately before before_start_ts (the session about

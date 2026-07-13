@@ -13,6 +13,25 @@ class BaseStrategy(ABC):
     required_live_feeds: frozenset[LiveFeed]
 
     @property
+    def has_open_trade_cycle(self) -> bool:
+        """True while this strategy is mid-cycle and must keep holding
+        the shared trading slot (see trading/funds.py::TradingSlotArbiter)
+        across session boundaries -- e.g. a martingale recovery that isn't
+        done until it wins or gives up. bot/loop.py checks this right
+        after a session resolves: if False, the slot is released for the
+        next bot in priority order; if True, this bot keeps it into the
+        next session.
+
+        Default False -- most strategies (e.g. PolinaStrategy) place at
+        most one trade per session with no cross-session recovery, so the
+        slot is held only from that trade's fill to its own resolution.
+        Same declarative, open-to-every-strategy shape as required_
+        live_feeds: a strategy that needs different slot-holding behavior
+        overrides this rather than the loop special-casing it by name.
+        """
+        return False
+
+    @property
     def required_history_depth(self) -> int:
         """How many resolved past outcomes (market.market_history) this
         strategy needs. 0 by default -- most strategies never read history

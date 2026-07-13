@@ -19,6 +19,7 @@ What it should not do:
 import asyncio
 import time
 from decimal import Decimal
+from pathlib import Path
 
 import aiohttp
 
@@ -48,10 +49,16 @@ from market.state import LiveMarketState, MarketSnapshot
 from strategies.base import BaseStrategy
 from strategies.types import Outcome
 from trading.execution import TradeExecutor
+from trading.funds import BalanceService, TradingSlotArbiter
 from trading.outcome_catalog import OutcomeCatalog
-from trading.outcome_catalog.ui_snapshot import save_outcome_catalog_snapshot
+from trading.outcome_catalog.ui_snapshot import (
+    DEFAULT_OUTCOME_SNAPSHOT_PATH,
+    save_outcome_catalog_snapshot,
+)
+from trading.schedule import ScheduleConfig
 from trading.session_rules import check_session_rules
 from trading.session_state import SessionState
+from trading.settings import TradingSettings
 
 
 async def initialize_market_state(
@@ -61,6 +68,7 @@ async def initialize_market_state(
     listener_config: ListenerConfig | None = None,
     outcome_catalog: OutcomeCatalog | None = None,
     require_boundary_prep: bool = False,
+    snapshot_path: Path | None = None,
 ) -> LiveMarketState:
 
     """Create the fixed starting state for one market session.
@@ -159,6 +167,7 @@ async def initialize_market_state(
                         most_recent_start_ts=resolved_entries[-1][0]
                     ),
                     window_seconds=config.window_seconds,
+                    path=snapshot_path or DEFAULT_OUTCOME_SNAPSHOT_PATH,
                 )
 
     async with aiohttp.ClientSession(
@@ -219,6 +228,10 @@ async def _execute_trade_signal(
     executor: TradeExecutor,
     session_state: SessionState,
     live_state: LiveMarketState,
+    arbiter: TradingSlotArbiter,
+    balance_service: BalanceService,
+    bot_id: str,
+    strategy: BaseStrategy,
 ) -> None:
     if not result.has_trade_signal:
         return
@@ -300,9 +313,27 @@ async def _execute_trade_signal(
             )
             return
 
+    # Shared-wallet gate: only the bot holding the trading slot may place
+    # an order (see trading/funds.py::TradingSlotArbiter). Denied claims
+    # skip this window's trade entirely -- never queued -- so a lower-
+    # priority bot's history/catalog still keeps updating normally while
+    # blocked.
+    claim = await arbiter.try_claim(bot_id)
+    if not claim.granted:
+        log_trade_event(
+            f"Skipping trade: trading slot unavailable ({claim.reason})",
+            event="slot_blocked",
+            reason=claim.reason,
+        )
+        return
+
     execution_result = await executor.execute(order)
 
     if execution_result.success:
+        # The cache must reflect spent funds immediately, not wait out the
+        # rest of BalanceService's TTL window -- the next risk check (this
+        # bot's or another's) could otherwise see a stale, too-high balance.
+        await balance_service.force_refresh()
         session_state.record_trade(
             outcome=order.outcome,
             # None for strategies that never requested LiveFeed.CURRENT_
@@ -315,6 +346,15 @@ async def _execute_trade_signal(
             entry_price=entry_ask_price,
             amount_usd=order.amount_usd,
         )
+    elif not strategy.has_open_trade_cycle:
+        # A claim that never resulted in a fill must not lock the roster
+        # -- release right away rather than waiting for bot/loop.py's
+        # post-resolution check. Skipped when the strategy already
+        # considers itself mid-cycle (e.g. CandleStreak sets its pending
+        # state as part of deciding to bet, before execution is attempted)
+        # -- that case releases the normal way, once the cycle actually
+        # closes.
+        await arbiter.release(bot_id)
 
 
 async def run_market_session(
@@ -326,6 +366,12 @@ async def run_market_session(
     executor: TradeExecutor,
     live_state: LiveMarketState,
     outcome_catalog: OutcomeCatalog,
+    arbiter: TradingSlotArbiter,
+    balance_service: BalanceService,
+    bot_id: str,
+    trading_settings: TradingSettings | None = None,
+    schedule: ScheduleConfig | None = None,
+    snapshot_path: Path | None = None,
 ) -> SessionState:
     """Run one market window, using an already-prepared state, until it ends.
 
@@ -340,6 +386,11 @@ async def run_market_session(
     right when the current session starts preparing, so this is the
     freshest point market_history can be read from.
 
+    trading_settings/schedule/snapshot_path default to None, which
+    reproduces today's single-bot behavior (the DEFAULT_* singletons and
+    the shared snapshot file) -- a multi-bot caller (bot/loop.py, from its
+    own BotInstance) passes its own per-bot values instead.
+
     Returns the session's final SessionState so the caller can see what (if
     anything) got traded -- e.g. bot/loop.py uses session_state.entry to
     resolve win/loss for the risk circuit breaker (trading/risk_rules.py).
@@ -351,7 +402,9 @@ async def run_market_session(
     config = get_market_config(market_key)
     timeframe = get_timeframe_config(config.timeframe_key)
     required_feeds = strategy_live_feeds(strategy)
-    trading_settings = DEFAULT_TRADING_SETTINGS
+    trading_settings = trading_settings or DEFAULT_TRADING_SETTINGS
+    schedule = schedule or DEFAULT_SCHEDULE_CONFIG
+    snapshot_path = snapshot_path or DEFAULT_OUTCOME_SNAPSHOT_PATH
 
     # The window immediately before this new session -- the most recent
     # one that could possibly have been recorded by now.
@@ -390,7 +443,9 @@ async def run_market_session(
         # UI-only, separate from the log line above -- see trading/
         # outcome_catalog/ui_snapshot.py for why this needs its own file
         # rather than the Run tab parsing the log text.
-        save_outcome_catalog_snapshot(catalog_entries, window_seconds=config.window_seconds)
+        save_outcome_catalog_snapshot(
+            catalog_entries, window_seconds=config.window_seconds, path=snapshot_path
+        )
 
     session_state = SessionState(market_slug=live_state.market_slug)
 
@@ -437,7 +492,7 @@ async def run_market_session(
             session_check = check_session_rules(
                 live_state=live_state,
                 timeframe=timeframe,
-                schedule=DEFAULT_SCHEDULE_CONFIG,
+                schedule=schedule,
                 session_state=session_state,
                 max_trades_per_session=trading_settings.max_trades_per_session,
                 now_ts=now_ts,
@@ -506,6 +561,10 @@ async def run_market_session(
                 executor=executor,
                 session_state=session_state,
                 live_state=live_state,
+                arbiter=arbiter,
+                balance_service=balance_service,
+                bot_id=bot_id,
+                strategy=strategy,
             )
 
             await asyncio.sleep(evaluate_every_seconds)

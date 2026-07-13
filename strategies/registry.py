@@ -9,15 +9,26 @@ Easy idea:
     otherwise do.
 
 Same error-message convention as configs/market_config.py::get_market_config.
+
+Multi-bot settings/state_path:
+    A single process can now run several bot instances on the same
+    strategy_key with different settings (see trading/instances.py) --
+    build_strategy() accepts settings/state_path overrides for that.
+    Passing neither reproduces exactly today's single-bot behavior (the
+    DEFAULT_* singleton, and CandleStreakStrategy's own default state
+    file path), which is what main.py's CLI-override / legacy-manifest
+    path still relies on.
 """
 
 from collections.abc import Callable
+from pathlib import Path
+from typing import Any
 
 from configs.candle_streak_config import DEFAULT_CANDLE_STREAK_SETTINGS
 from configs.polina_config import DEFAULT_POLINA_SETTINGS
 from strategies.base import BaseStrategy
-from strategies.candle_streak import CandleStreakStrategy
-from strategies.polina import PolinaStrategy
+from strategies.candle_streak import CandleStreakSettings, CandleStreakStrategy
+from strategies.polina import PolinaSettings, PolinaStrategy
 
 STRATEGY_FACTORIES: dict[str, Callable[[], BaseStrategy]] = {
     "polina": lambda: PolinaStrategy(settings=DEFAULT_POLINA_SETTINGS),
@@ -34,10 +45,44 @@ STRATEGY_CLASSES: dict[str, type[BaseStrategy]] = {
     "candle_streak": CandleStreakStrategy,
 }
 
+# The settings type each strategy_key expects -- trading/instances.py
+# validates a manifest's BotInstance.strategy_settings against this before
+# a mismatched settings object (e.g. PolinaSettings handed to a
+# candle_streak bot) can ever reach build_strategy() below.
+SETTINGS_TYPES: dict[str, type] = {
+    "polina": PolinaSettings,
+    "candle_streak": CandleStreakSettings,
+}
 
-def build_strategy(key: str) -> BaseStrategy:
-    try:
-        return STRATEGY_FACTORIES[key]()
-    except KeyError as exc:
+_DEFAULT_SETTINGS: dict[str, Any] = {
+    "polina": DEFAULT_POLINA_SETTINGS,
+    "candle_streak": DEFAULT_CANDLE_STREAK_SETTINGS,
+}
+
+
+def build_strategy(
+    key: str,
+    *,
+    settings: Any | None = None,
+    state_path: Path | None = None,
+) -> BaseStrategy:
+    """Build one strategy instance.
+
+    settings=None uses that strategy's DEFAULT_* singleton (today's
+    single-bot behavior); state_path=None uses CandleStreakStrategy's own
+    default file path and is ignored by strategies that don't persist
+    state. Both are per-bot overrides for a multi-instance manifest.
+    """
+    if key not in STRATEGY_FACTORIES:
         available = ", ".join(sorted(STRATEGY_FACTORIES))
-        raise ValueError(f"Unknown strategy {key!r}. Available strategies: {available}") from exc
+        raise ValueError(f"Unknown strategy {key!r}. Available strategies: {available}")
+
+    resolved_settings = _DEFAULT_SETTINGS[key] if settings is None else settings
+
+    if key == "candle_streak":
+        kwargs: dict[str, Any] = {}
+        if state_path is not None:
+            kwargs["state_path"] = state_path
+        return CandleStreakStrategy(settings=resolved_settings, **kwargs)
+
+    return STRATEGY_CLASSES[key](settings=resolved_settings)

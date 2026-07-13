@@ -20,8 +20,11 @@ from __future__ import annotations
 
 import re
 
+# The optional \[\S+\] token is the [bot_id] tag bot/logging_setup.py's
+# format inserts between the level and the logger name -- kept inside the
+# preserved prefix so translation never has to see or re-attach it.
 _PREFIX = re.compile(
-    r"^(?P<prefix>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3}\s+\S+\s+\S+:\s)(?P<message>.*)$"
+    r"^(?P<prefix>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3}\s+\S+\s+(?:\[\S+\]\s+)?\S+:\s)(?P<message>.*)$"
 )
 
 # Whole-message templates: the ENTIRE message after the logging prefix must
@@ -122,8 +125,8 @@ _WHOLE_MESSAGE_RULES: list[tuple[re.Pattern[str], str]] = [
         r"Каталог перед началом \g<slug>: \g<list>",
     ),
     (
-        re.compile(r"^Catalog: startup backfill, (?P<slug>\S+) not resolved by Gamma yet, retrying \(attempt (?P<n>\d+)\)$"),
-        r"Каталог: начальная загрузка, \g<slug> ещё не подтверждён Gamma, повтор (попытка \g<n>)",
+        re.compile(r"^Catalog: startup backfill, (?P<slug>\S+) not resolved by Gamma yet, still waiting$"),
+        r"Каталог: начальная загрузка, \g<slug> ещё не подтверждён Gamma, ожидание",
     ),
     (
         re.compile(r"^Catalog: startup Gamma backfill complete for (?P<key>\S+): (?P<list>.+)$"),

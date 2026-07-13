@@ -2,11 +2,20 @@
 configs/trading_config.py::DEFAULT_TRADING_SETTINGS.
 
 Two separate settings objects on one tab, on purpose -- RiskSettings (the
-consecutive-loss/wallet-balance circuit breaker) and TradingSettings (per-
-trade/per-session caps) are different concerns with different backend
-homes (trading/risk_rules.py vs trading/settings.py); grouping them here is
-just a UI convenience, not a merge of the two types. Save writes both
-files; each has its own independent Save-writer call.
+wallet-balance circuit breaker) and TradingSettings (per-trade/per-session
+caps) are different concerns with different backend homes (trading/
+risk_rules.py vs trading/settings.py); grouping them here is just a UI
+convenience, not a merge of the two types. Save writes both files; each
+has its own independent Save-writer call.
+
+Deliberately does NOT expose RiskSettings.max_consecutive_losses -- that
+field only ever fed trading/instances.py::default_instance_from_legacy_
+configs() as a fallback default for a single-bot CLI/pre-migration run,
+which made it look like a real, global "consecutive losses" control when
+every bot actually sets its own in its own Settings tab (ui/tabs/
+bot_tabs.py::BotSettingsTab) and this field never affected any of them.
+Whatever value is already on disk (fine, since this only exists for the
+legacy fallback) is preserved unchanged on Save rather than exposed here.
 """
 
 from __future__ import annotations
@@ -36,7 +45,6 @@ from ui.tabs._widgets import (
     parse_decimal,
     parse_int,
     parse_optional_decimal,
-    parse_optional_int,
 )
 
 
@@ -44,6 +52,7 @@ class RiskTab(ttk.Frame):
     def __init__(self, parent: tk.Widget) -> None:
         super().__init__(parent, padding=12)
         self._enabled_var = tk.BooleanVar(value=True)
+        self._current_max_consecutive_losses: int | None = None
         self._build()
         self.reload()
 
@@ -54,22 +63,21 @@ class RiskTab(ttk.Frame):
 
         self._min_balance = labeled_entry(self, 1, t("Min wallet balance (USD, blank = off)"))
         self._max_balance = labeled_entry(self, 2, t("Max wallet balance (USD, blank = off)"))
-        self._max_losses = labeled_entry(self, 3, t("Max consecutive losses (blank = off)"))
 
         trading_limits = ttk.LabelFrame(self, text=t("Trading limits"))
-        trading_limits.grid(row=4, column=0, columnspan=2, sticky="w", pady=(10, 4))
+        trading_limits.grid(row=3, column=0, columnspan=2, sticky="w", pady=(10, 4))
         self._max_trades_per_session = labeled_entry(
             trading_limits, 0, t("Max trades per session")
         )
         self._max_live_trade_usd = labeled_entry(trading_limits, 1, t("Max live trade (USD)"))
 
         ttk.Button(self, text=t("Save"), command=self._on_save).grid(
-            row=5, column=0, sticky="w", padx=6, pady=(10, 3)
+            row=4, column=0, sticky="w", padx=6, pady=(10, 3)
         )
         ttk.Button(self, text=t("Reload from file"), command=self.reload).grid(
-            row=5, column=1, sticky="w", padx=6, pady=(10, 3)
+            row=4, column=1, sticky="w", padx=6, pady=(10, 3)
         )
-        self._status = StatusLabel(self, row=6)
+        self._status = StatusLabel(self, row=5)
 
     def reload(self) -> None:
         try:
@@ -84,9 +92,7 @@ class RiskTab(ttk.Frame):
         self._min_balance.insert(0, decimal_to_entry_text(settings.min_wallet_balance_usd))
         self._max_balance.delete(0, "end")
         self._max_balance.insert(0, decimal_to_entry_text(settings.max_wallet_balance_usd))
-        self._max_losses.delete(0, "end")
-        if settings.max_consecutive_losses is not None:
-            self._max_losses.insert(0, str(settings.max_consecutive_losses))
+        self._current_max_consecutive_losses = settings.max_consecutive_losses
 
         try:
             importlib.reload(trading_config_module)
@@ -115,9 +121,7 @@ class RiskTab(ttk.Frame):
                 max_wallet_balance_usd=parse_optional_decimal(
                     self._max_balance.get(), t("Max wallet balance")
                 ),
-                max_consecutive_losses=parse_optional_int(
-                    self._max_losses.get(), t("Max consecutive losses")
-                ),
+                max_consecutive_losses=self._current_max_consecutive_losses,
             )
             trading_settings = TradingSettings(
                 max_trades_per_session=parse_int(

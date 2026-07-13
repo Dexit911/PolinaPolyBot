@@ -6,6 +6,17 @@ the bot subprocess is the only writer, this tab is only ever a reader (plus
 the Clear button, which just deletes the file). Reload happens whenever
 this tab gains focus (see App._on_tab_changed in ui/app.py), same pattern
 as the config tabs picking up hand-edited files.
+
+Per-bot filtering:
+    With several bots sharing one ledger (see trading/instances.py), an
+    optional bot_id restricts the summary/table to just that bot's own
+    records (SessionRecord.bot_id) -- used by ui/tabs/bot_tabs.py for the
+    per-bot Stats view. None (the default, and what the GLOBAL Stats tab
+    always uses) shows every record from every bot, same as before
+    bot identity existed. Clear history is disabled while filtered --
+    trading/trade_history.py has no "delete just this bot's rows"
+    operation, and wiping everyone's history to clear one bot's would be
+    a bad surprise.
 """
 
 from __future__ import annotations
@@ -15,17 +26,31 @@ from datetime import datetime
 from decimal import Decimal
 from tkinter import messagebox, ttk
 
-from trading.trade_history import DEFAULT_TRADE_HISTORY_PATH, clear_trade_history, load_trade_history
+from trading.trade_history import (
+    DEFAULT_TRADE_HISTORY_PATH,
+    TradeHistory,
+    clear_trade_history,
+    load_trade_history,
+)
 from ui.i18n import t
 
 _COLUMNS = ("time", "market", "side", "entry_price", "amount", "result", "pnl")
 
 
 class StatsTab(ttk.Frame):
-    def __init__(self, parent: tk.Widget) -> None:
+    def __init__(self, parent: tk.Widget, *, bot_id: str | None = None) -> None:
         super().__init__(parent, padding=12)
+        self._bot_id = bot_id
         self._build()
         self.reload()
+
+    def set_bot_id(self, bot_id: str | None) -> None:
+        """Switch which bot this view is scoped to (None = every bot) --
+        used when ui/tabs/bot_tabs.py's roster selection changes to a
+        different bot, reusing the same widget instance.
+        """
+        self._bot_id = bot_id
+        self._clear_button.configure(state="disabled" if bot_id is not None else "normal")
 
     def _build(self) -> None:
         summary = ttk.LabelFrame(self, text=t("Summary"))
@@ -40,7 +65,10 @@ class StatsTab(ttk.Frame):
         controls = ttk.Frame(self)
         controls.grid(row=1, column=0, sticky="w", pady=(0, 8))
         ttk.Button(controls, text=t("Refresh"), command=self.reload).pack(side="left", padx=(0, 6))
-        ttk.Button(controls, text=t("Clear history"), command=self._on_clear).pack(side="left")
+        self._clear_button = ttk.Button(controls, text=t("Clear history"), command=self._on_clear)
+        self._clear_button.pack(side="left")
+        if self._bot_id is not None:
+            self._clear_button.configure(state="disabled")
 
         table_frame = ttk.Frame(self)
         table_frame.grid(row=2, column=0, sticky="nsew")
@@ -76,6 +104,10 @@ class StatsTab(ttk.Frame):
 
     def reload(self) -> None:
         history = load_trade_history(DEFAULT_TRADE_HISTORY_PATH)
+        if self._bot_id is not None:
+            history = TradeHistory(
+                records=[r for r in history.records if r.bot_id == self._bot_id]
+            )
 
         win_rate = history.win_rate
         win_rate_text = t("n/a") if win_rate is None else f"{win_rate * 100:.1f}%"
@@ -129,6 +161,8 @@ class StatsTab(ttk.Frame):
             )
 
     def _on_clear(self) -> None:
+        if self._bot_id is not None:
+            return
         if not messagebox.askyesno(
             t("Clear history"),
             t("This permanently deletes all recorded session/trade history. Continue?"),

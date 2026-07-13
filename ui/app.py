@@ -1,8 +1,31 @@
-"""Root Tk application: ties the five tabs together.
+"""Root Tk application: roster + tabs.
 
-Nothing here imports bot.loop/bot.session/trading/market/strategies for
-running the bot -- only ui.bot_process, which always shells out to
-main.py. See ui/bot_process.py for why.
+Nothing here imports bot.loop/bot.session for running the bot -- only
+ui.bot_process, which always shells out to main.py. See ui/bot_process.py
+for why.
+
+Layout: a Roster (ui/tabs/roster.py) always visible on the left, listing
+every configured bot instance plus a GLOBAL row and each bot's own P&L.
+The Notebook on the right shows one of two tab sets, swapped (via
+Notebook.forget()/add(), not destroyed -- see _show_global()/_show_bot())
+whenever the roster selection changes:
+
+    - GLOBAL selected (the default): things genuinely shared across every
+      bot -- Risk (wallet floor/ceiling + trade limits), Timeframes,
+      Credentials, the merged ([bot_id]-tagged) log + Start/Stop control
+      (Run), and all-bots Stats. There is deliberately no global
+      Strategy/Schedule tab: those used to only serve as one-time
+      templates for a newly created bot and never affected an existing
+      one, which was confusing -- a new bot now just starts from that
+      strategy's own fixed built-in default (see ui/tabs/roster.py::
+      _AddBotDialog) and you edit it immediately after, in its own tabs.
+    - A bot selected: that bot's own Settings/Schedule/Logs/Stats (ui/
+      tabs/bot_tabs.py) -- "the same interface, scoped to one bot."
+
+Both the merged Run-tab log and any bot's own filtered Logs sub-tab read
+through one ui/log_hub.py::LogHub, which is the only thing that drains
+the subprocess's output_queue (see its module docstring) -- this class
+owns the one after()-loop that calls LogHub.poll().
 """
 
 from __future__ import annotations
@@ -10,69 +33,132 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import messagebox, ttk
 
+from ui import instances_store
 from ui.bot_process import BotProcess
 from ui.i18n import t
+from ui.log_hub import LogHub
+from ui.tabs.bot_tabs import BotLogTab, BotScheduleTab, BotSettingsTab
 from ui.tabs.credentials_tab import CredentialsTab
 from ui.tabs.risk_tab import RiskTab
+from ui.tabs.roster import Roster
 from ui.tabs.run_tab import RunTab
-from ui.tabs.schedule_tab import ScheduleTab
 from ui.tabs.stats_tab import StatsTab
-from ui.tabs.strategy_tab import StrategyTab
 from ui.tabs.timeframe_tab import TimeframeTab
+
+_LOG_POLL_MS = 250
+_ROSTER_POLL_MS = 2000
 
 
 class App:
     def __init__(self) -> None:
+        instances_store.migrate_if_needed()
+
         self.root = tk.Tk()
         self.root.title("PolinaPolyBot")
-        self.root.geometry("760x680")
+        self.root.geometry("980x720")
 
         self._bot_process = BotProcess()
+        self._log_hub = LogHub(self._bot_process)
 
-        notebook = ttk.Notebook(self.root)
-        notebook.pack(fill="both", expand=True)
+        body = ttk.Frame(self.root)
+        body.pack(fill="both", expand=True)
 
-        self._strategy_tab = StrategyTab(notebook)
-        self._risk_tab = RiskTab(notebook)
-        self._schedule_tab = ScheduleTab(notebook)
-        self._timeframe_tab = TimeframeTab(notebook)
-        self._run_tab = RunTab(notebook, self._bot_process)
-        self._credentials_tab = CredentialsTab(notebook)
-        self._stats_tab = StatsTab(notebook)
+        self._roster = Roster(body, on_selection_changed=self._on_roster_selection_changed)
+        self._roster.pack(side="left", fill="y", padx=(6, 0), pady=6)
 
-        notebook.add(self._strategy_tab, text=t("Strategy"))
-        notebook.add(self._risk_tab, text=t("Risk"))
-        notebook.add(self._schedule_tab, text=t("Schedule"))
-        notebook.add(self._timeframe_tab, text=t("Timeframes"))
-        notebook.add(self._run_tab, text=t("Run"))
-        notebook.add(self._credentials_tab, text=t("Credentials"))
-        notebook.add(self._stats_tab, text=t("Stats"))
+        self._notebook = ttk.Notebook(body)
+        self._notebook.pack(side="left", fill="both", expand=True, padx=6, pady=6)
+        self._notebook.bind("<<NotebookTabChanged>>", lambda _e: self._on_tab_changed())
 
-        # Reload each config tab's fields from disk whenever it gains focus,
-        # so a hand edit made to a config file while the UI is open doesn't
-        # get silently clobbered by a stale in-memory form on the next Save.
-        self._reloadable_tabs = {
-            self._strategy_tab: self._strategy_tab.reload,
-            self._risk_tab: self._risk_tab.reload,
-            self._schedule_tab: self._schedule_tab.reload,
-            self._timeframe_tab: self._timeframe_tab.reload,
-            self._credentials_tab: self._credentials_tab.refresh_status,
-            # Not a config-editing tab, but its timeframe info display can
-            # go stale after a Timeframes-tab save -- refresh here too.
-            self._run_tab: self._run_tab._on_market_changed,
-            # Also not config-editing -- reload so newly-finished sessions
-            # from a running bot subprocess show up as soon as you look.
-            self._stats_tab: self._stats_tab.reload,
-        }
-        notebook.bind("<<NotebookTabChanged>>", lambda _event: self._on_tab_changed(notebook))
+        # GLOBAL tabs -- built once, re-added to the notebook by _show_global().
+        self._risk_tab = RiskTab(self._notebook)
+        self._timeframe_tab = TimeframeTab(self._notebook)
+        self._run_tab = RunTab(self._notebook, self._bot_process, self._log_hub)
+        self._credentials_tab = CredentialsTab(self._notebook)
+        self._all_bots_stats_tab = StatsTab(self._notebook, bot_id=None)
+
+        self._global_tabs: list[tuple[tk.Widget, str, object]] = [
+            (self._risk_tab, t("Risk (global)"), self._risk_tab.reload),
+            (self._timeframe_tab, t("Timeframes"), self._timeframe_tab.reload),
+            (self._run_tab, t("Run"), lambda: None),
+            (self._credentials_tab, t("Credentials"), self._credentials_tab.refresh_status),
+            (self._all_bots_stats_tab, t("Stats (all bots)"), self._all_bots_stats_tab.reload),
+        ]
+
+        # Per-bot tabs -- also built once; set_bot_id() repoints them
+        # instead of recreating a widget set per bot.
+        self._bot_settings_tab = BotSettingsTab(self._notebook)
+        self._bot_schedule_tab = BotScheduleTab(self._notebook)
+        self._bot_log_tab = BotLogTab(self._notebook, log_hub=self._log_hub)
+        self._bot_stats_tab = StatsTab(self._notebook, bot_id=None)
+
+        self._bot_tabs: list[tuple[tk.Widget, str, object]] = [
+            (self._bot_settings_tab, t("Settings"), self._bot_settings_tab.reload),
+            (self._bot_schedule_tab, t("Schedule"), self._bot_schedule_tab.reload),
+            (self._bot_log_tab, t("Logs"), lambda: None),
+            (self._bot_stats_tab, t("Stats"), self._bot_stats_tab.reload),
+        ]
+
+        self._reload_by_widget: dict[tk.Widget, object] = {}
+        self._current_selection: str | None = "__unset__"  # sentinel, never a real bot_id
+        self._show_global()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.after(_LOG_POLL_MS, self._poll_log_hub)
+        self.root.after(_ROSTER_POLL_MS, self._poll_roster)
 
-    def _on_tab_changed(self, notebook: ttk.Notebook) -> None:
-        selected = notebook.nametowidget(notebook.select())
-        reload_fn = self._reloadable_tabs.get(selected)
+    def _swap_notebook_tabs(self, tabs: list[tuple[tk.Widget, str, object]]) -> None:
+        for tab_id in self._notebook.tabs():
+            self._notebook.forget(tab_id)
+        self._reload_by_widget = {}
+        for widget, label, reload_fn in tabs:
+            self._notebook.add(widget, text=label)
+            self._reload_by_widget[widget] = reload_fn
+        if tabs:
+            tabs[0][2]()
+
+    def _show_global(self) -> None:
+        self._current_selection = None
+        self._swap_notebook_tabs(self._global_tabs)
+
+    def _show_bot(self, bot_id: str) -> None:
+        self._current_selection = bot_id
+        self._bot_settings_tab.set_bot_id(bot_id)
+        self._bot_schedule_tab.set_bot_id(bot_id)
+        self._bot_log_tab.set_bot_id(bot_id)
+        self._bot_stats_tab.set_bot_id(bot_id)
+        self._swap_notebook_tabs(self._bot_tabs)
+
+    def _on_roster_selection_changed(self, bot_id: str | None) -> None:
+        # Defense in depth alongside ui/tabs/roster.py::Roster.reload()'s
+        # own guard: never rebuild the notebook (which resets it to its
+        # first tab) unless the roster selection actually changed --
+        # otherwise a periodic roster refresh re-asserting the same
+        # selection would silently kick the user back to tab 1 every
+        # couple of seconds.
+        if bot_id == self._current_selection:
+            return
+        if bot_id is None:
+            self._show_global()
+        else:
+            self._show_bot(bot_id)
+
+    def _on_tab_changed(self) -> None:
+        selection = self._notebook.select()
+        if not selection:
+            return
+        widget = self._notebook.nametowidget(selection)
+        reload_fn = self._reload_by_widget.get(widget)
         if reload_fn is not None:
             reload_fn()
+
+    def _poll_log_hub(self) -> None:
+        self._log_hub.poll()
+        self.root.after(_LOG_POLL_MS, self._poll_log_hub)
+
+    def _poll_roster(self) -> None:
+        self._roster.reload()
+        self.root.after(_ROSTER_POLL_MS, self._poll_roster)
 
     def _on_close(self) -> None:
         # Blocks closing rather than offering "leave it running" -- once
