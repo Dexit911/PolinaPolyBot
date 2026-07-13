@@ -7,13 +7,19 @@ __pycache__/
 *.so
 .env
 
-# Packaged portable distribution (large binary, rebuild via PyInstaller instead of committing)
+# Packaged portable distribution (large binaries, rebuild via build_portable.py instead of committing)
 PolinaPolyBot_portable.zip
+build_pyinstaller/
 
 # Runtime-generated: bot logs, lock file, persisted trade ledger, ad-hoc
 # trade reports -- none of this is source, all of it is per-machine state.
 logs/
 trade_history_debug.txt
+
+# Downloaded/derived Telonex market data (data_analysis/telonex_pipeline.py)
+# -- large (1GB+ parquet cache) and regenerable by re-running the pipeline,
+# not source.
+data_analysis/telonex_data/
 # Distribution / packaging
 .Python
 build/
