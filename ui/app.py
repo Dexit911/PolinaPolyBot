@@ -1,10 +1,14 @@
-"""Root Tk application: roster + tabs.
+"""Root Tk application: slot-status bar + roster + tabs.
 
 Nothing here imports bot.loop/bot.session for running the bot -- only
 ui.bot_process, which always shells out to main.py. See ui/bot_process.py
 for why.
 
-Layout: a Roster (ui/tabs/roster.py) always visible on the left, listing
+Layout: a thin always-visible bar at the very top (independent of the
+Roster/Notebook below it and whichever tab is selected) shows the shared
+TradingSlotArbiter's current holder/waiters, derived by ui/log_hub.py
+from the log stream -- see _update_slot_status(). Below that, a Roster
+(ui/tabs/roster.py) always visible on the left, listing
 every configured bot instance plus a GLOBAL row and each bot's own P&L.
 The Notebook on the right shows one of two tab sets, swapped (via
 Notebook.forget()/add(), not destroyed -- see _show_global()/_show_bot())
@@ -59,6 +63,19 @@ class App:
 
         self._bot_process = BotProcess()
         self._log_hub = LogHub(self._bot_process)
+
+        # Always-visible strip above the Roster/Notebook, independent of
+        # whichever tab is selected -- "who holds the shared trading slot
+        # right now" (see trading/funds.py::TradingSlotArbiter) is process-
+        # wide state, not any one bot's own. Derived purely from the log
+        # stream by ui/log_hub.py, since the arbiter itself lives inside
+        # the bot subprocess and never crosses that boundary.
+        top_bar = ttk.Frame(self.root)
+        top_bar.pack(side="top", fill="x", padx=6, pady=(6, 0))
+        self._slot_status_var = tk.StringVar(value=t("No bot is currently trading yet"))
+        ttk.Label(
+            top_bar, textvariable=self._slot_status_var, font=("", 10, "bold")
+        ).pack(side="left")
 
         body = ttk.Frame(self.root)
         body.pack(fill="both", expand=True)
@@ -154,7 +171,18 @@ class App:
 
     def _poll_log_hub(self) -> None:
         self._log_hub.poll()
+        self._update_slot_status()
         self.root.after(_LOG_POLL_MS, self._poll_log_hub)
+
+    def _update_slot_status(self) -> None:
+        holder, waiters = self._log_hub.slot_status()
+        if holder is None:
+            self._slot_status_var.set(t("No bot is currently trading yet"))
+            return
+        text = t("Active: {bot_id}", bot_id=holder)
+        if waiters:
+            text += "   |   " + t("Waiting: {bot_ids}", bot_ids=", ".join(waiters))
+        self._slot_status_var.set(text)
 
     def _poll_roster(self) -> None:
         self._roster.reload()

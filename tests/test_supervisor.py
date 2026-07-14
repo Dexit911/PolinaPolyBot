@@ -11,13 +11,17 @@ from __future__ import annotations
 
 import asyncio
 import functools
+from decimal import Decimal
 
 import bot.supervisor as supervisor_module
 from bot.supervisor import run_all_bots
 from configs.polina_config import DEFAULT_POLINA_SETTINGS
 from configs.schedule_config import DEFAULT_SCHEDULE_CONFIG
+from trading.funds import PortfolioBankSettings
 from trading.instances import BotInstance
 from trading.risk_rules import RiskSettings
+
+_TEST_BANK_SETTINGS = PortfolioBankSettings(starting_balance_usd=Decimal("100"))
 
 
 def async_test(fn):
@@ -83,6 +87,7 @@ async def test_one_bot_crashing_does_not_stop_the_others(monkeypatch):
         executor=_FakeExecutor(),
         trade_history=object(),
         risk_settings=RiskSettings(enabled=False),
+        portfolio_bank_settings=_TEST_BANK_SETTINGS,
         listener_config=object(),
         evaluate_every_seconds=4.0,
         arbitration_seconds=0.01,
@@ -111,6 +116,7 @@ async def test_crashed_bot_releases_the_slot_it_held(monkeypatch):
         executor=_FakeExecutor(),
         trade_history=object(),
         risk_settings=RiskSettings(enabled=False),
+        portfolio_bank_settings=_TEST_BANK_SETTINGS,
         listener_config=object(),
         evaluate_every_seconds=4.0,
         arbitration_seconds=0.01,
@@ -131,6 +137,7 @@ async def test_no_enabled_instances_returns_without_error(monkeypatch):
         executor=_FakeExecutor(),
         trade_history=object(),
         risk_settings=RiskSettings(enabled=False),
+        portfolio_bank_settings=_TEST_BANK_SETTINGS,
         listener_config=object(),
         evaluate_every_seconds=4.0,
     )
@@ -168,6 +175,7 @@ async def test_cancelling_run_all_bots_cancels_every_task(monkeypatch):
             executor=_FakeExecutor(),
             trade_history=object(),
             risk_settings=RiskSettings(enabled=False),
+            portfolio_bank_settings=_TEST_BANK_SETTINGS,
             listener_config=object(),
             evaluate_every_seconds=4.0,
             arbitration_seconds=0.01,

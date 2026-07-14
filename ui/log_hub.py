@@ -49,19 +49,59 @@ class LogHub:
     """Owns the one and only queue.get_nowait() loop over a BotProcess's
     output. Call poll() once per UI tick (see ui/app.py); everything else
     reads through subscribe()/history().
+
+    Also derives live shared-trading-slot state (see trading/funds.py::
+    TradingSlotArbiter) purely from the same text stream: the arbiter
+    itself is an in-process object inside the bot subprocess and never
+    crosses the process boundary (see ui/bot_process.py), so "who holds
+    it right now" and "who's recently been blocked" can only ever be
+    inferred from the slot_claimed/slot_released/slot_blocked lines
+    bot/session.py, bot/loop.py, and bot/supervisor.py already log (see
+    bot/logging_setup.py's event schema) -- see slot_status().
     """
 
     def __init__(self, bot_process: BotProcess) -> None:
         self._bot_process = bot_process
         self._history: deque[str] = deque(maxlen=_MAX_HISTORY_LINES)
         self._subscribers: list[Callable[[list[str]], None]] = []
+        self._slot_holder: str | None = None
+        self._slot_waiters: set[str] = set()
 
     def reset(self) -> None:
         """Clear history -- called when a fresh bot subprocess starts, so
         a new run's log views don't open pre-seeded with the previous
-        run's lines.
+        run's lines. Also clears the derived slot state for the same
+        reason: a new subprocess starts with a fresh, empty
+        TradingSlotArbiter, and any holder/waiters inferred from the
+        previous run's lines are meaningless once it's gone.
         """
         self._history.clear()
+        self._slot_holder = None
+        self._slot_waiters = set()
+
+    def slot_status(self) -> tuple[str | None, tuple[str, ...]]:
+        """(holder_bot_id, waiting_bot_ids) as last inferred from the log
+        stream -- None/() before any bot has ever claimed/been blocked
+        this run. waiting_bot_ids is sorted for stable display order, and
+        reset whenever the holder changes (see _process_slot_line) since
+        a blocked attempt against the *previous* holder says nothing
+        about contention for the new one.
+        """
+        return self._slot_holder, tuple(sorted(self._slot_waiters))
+
+    def _process_slot_line(self, line: str) -> None:
+        bot_id = extract_bot_id(line)
+        if bot_id is None:
+            return
+        if "Trading slot claimed" in line:
+            self._slot_holder = bot_id
+            self._slot_waiters = set()
+        elif "Trading slot released" in line:
+            if self._slot_holder == bot_id:
+                self._slot_holder = None
+                self._slot_waiters = set()
+        elif "Skipping trade: trading slot unavailable" in line:
+            self._slot_waiters.add(bot_id)
 
     def subscribe(self, callback: Callable[[list[str]], None]) -> None:
         self._subscribers.append(callback)
@@ -80,6 +120,9 @@ class LogHub:
 
         if not drained:
             return
+
+        for line in drained:
+            self._process_slot_line(line)
 
         self._history.extend(drained)
         for callback in list(self._subscribers):

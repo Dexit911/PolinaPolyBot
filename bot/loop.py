@@ -14,19 +14,22 @@ from decimal import Decimal
 from pathlib import Path
 
 from bot.heartbeat import strategy_live_feeds, strategy_requires_boundary_prep
-from bot.logging_setup import log_outcome_event, log_trade_event
+from bot.logging_setup import log_trade_event
 from bot.session import initialize_market_state, run_market_session
 from configs.market_config import get_market_config
 from configs.timeframe_config import get_timeframe_config
-from market.api import et_iso_from_seconds
 from market.listeners import ListenerConfig
 from market.live_feeds import LiveFeed
 from market.state import LiveMarketState
 from strategies.base import BaseStrategy
 from strategies.types import Outcome
 from trading.execution import TradeExecutor
-from trading.funds import BalanceService, TradingSlotArbiter
-from trading.outcome_catalog import OutcomeCatalog, backfill_outcome_catalog
+from trading.funds import BalanceService, PortfolioBank, TradingSlotArbiter
+from trading.outcome_catalog import (
+    OutcomeCatalog,
+    backfill_outcome_catalog,
+    retry_catalog_gaps,
+)
 from trading.outcome_catalog.ui_snapshot import (
     DEFAULT_OUTCOME_SNAPSHOT_PATH,
     save_outcome_catalog_snapshot,
@@ -54,6 +57,7 @@ async def run_bot_loop(
     outcome_catalog: OutcomeCatalog,
     arbiter: TradingSlotArbiter,
     balance_service: BalanceService,
+    bank: PortfolioBank,
     bot_id: str,
     retry_seconds: float = 5.0,
     strategy_key: str | None = None,
@@ -163,7 +167,17 @@ async def run_bot_loop(
             bot_id=bot_id,
             strategy=strategy,
             market_key=market_key,
+            bank=bank,
         )
+
+        # Patches any catalog entry a missed RTDS anchor capture left as
+        # Outcome.NONE (see trading/outcome_catalog/gap_repair.py) -- same
+        # "no-op, no network calls, if nothing's pending" shape as the
+        # ledger retry just above. Only meaningful once this bot's own
+        # catalog actually has entries, i.e. the same wants_history gate
+        # backfill_outcome_catalog() uses below.
+        if wants_history:
+            await retry_catalog_gaps(outcome_catalog, config)
 
         next_state_task: asyncio.Task[LiveMarketState] | None = None
         try:
@@ -182,39 +196,28 @@ async def run_bot_loop(
                         config,
                         before_start_ts=live_state.market_window_start,
                     )
-                    for backfilled_start_ts, backfilled_outcome in backfilled_entries:
-                        log_outcome_event(
-                            f"Catalog: outcome computed: {backfilled_outcome.value.upper()} "
-                            f"for window ending "
-                            f"{et_iso_from_seconds(backfilled_start_ts + config.window_seconds)}",
-                            event="outcome_computed",
-                            market_slug=config.slug_for_start(backfilled_start_ts),
-                            outcome=backfilled_outcome.value,
-                            window_start_ts=backfilled_start_ts,
-                            source="gamma",
-                        )
 
-                    # One summary line for the whole backfilled list, same
-                    # shape as bot/session.py's catalog_snapshot log --
-                    # this is the one-time Gamma seed's equivalent of that,
-                    # not a duplicate of it (that one logs on every session
-                    # start; this logs once, when the startup backfill
-                    # itself finishes).
-                    backfill_text = (
+                    # Deliberately just a console line, not a log_outcome_
+                    # event -- capped to the last 10 so it's still useful
+                    # to glance at without dumping the whole backfilled
+                    # list, and never written to logs/outcomes.log (was
+                    # noise nobody wanted to keep, especially with several
+                    # bots each doing their own backfill at startup). A
+                    # person watching the console (or the UI's merged Run
+                    # tab log, which reads this same process's stdout --
+                    # see ui/bot_process.py) still sees it live.
+                    recent_backfilled = backfilled_entries[-10:]
+                    recent_text = (
                         ", ".join(
-                            f"{backfilled_outcome.value.upper()}[gamma]: "
-                            f"{et_iso_from_seconds(backfilled_start_ts + config.window_seconds)}"
-                            for backfilled_start_ts, backfilled_outcome in backfilled_entries
+                            f"{outcome.value.upper()}[gamma]"
+                            for _, outcome in recent_backfilled
                         )
-                        if backfilled_entries
+                        if recent_backfilled
                         else "(empty)"
                     )
-                    log_outcome_event(
-                        f"Catalog: startup Gamma backfill complete for {market_key}: "
-                        f"{backfill_text}",
-                        event="catalog_backfilled",
-                        market_key=market_key,
-                        count=len(backfilled_entries),
+                    print(
+                        f"[{bot_id}] History catalog ready (Gamma backfill complete), "
+                        f"last {len(recent_backfilled)}: {recent_text}"
                     )
 
                     if backfilled_entries:
@@ -271,6 +274,8 @@ async def run_bot_loop(
             )
 
             won, profit_usd = _resolve_trade_result(session_state, resolved_outcome)
+            if profit_usd is not None:
+                bank.record_realized_pnl(profit_usd)
 
             _record_session_history(
                 trade_history=trade_history,
@@ -305,6 +310,7 @@ async def run_bot_loop(
             # slot into its next session instead.
             if arbiter.holder_id() == bot_id and not strategy.has_open_trade_cycle:
                 await arbiter.release(bot_id)
+                log_trade_event("Trading slot released", event="slot_released")
 
             live_state = await next_state_task if next_state_task is not None else None
 

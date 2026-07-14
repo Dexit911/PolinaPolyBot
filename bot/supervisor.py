@@ -40,7 +40,7 @@ from market.listeners import ListenerConfig
 from strategies.candle_streak_state import state_path_for_bot
 from strategies.registry import build_strategy
 from trading.execution import TradeExecutor
-from trading.funds import BalanceService, TradingSlotArbiter
+from trading.funds import BalanceService, PortfolioBank, PortfolioBankSettings, TradingSlotArbiter
 from trading.instances import BotInstance
 from trading.outcome_catalog import OutcomeCatalog
 from trading.outcome_catalog.ui_snapshot import snapshot_path_for_bot
@@ -62,6 +62,7 @@ async def run_all_bots(
     executor: TradeExecutor,
     trade_history: TradeHistory,
     risk_settings: RiskSettings,
+    portfolio_bank_settings: PortfolioBankSettings,
     listener_config: ListenerConfig,
     evaluate_every_seconds: float,
     retry_seconds: float = 5.0,
@@ -82,6 +83,7 @@ async def run_all_bots(
     arbiter = TradingSlotArbiter(
         [instance.bot_id for instance in instances], arbitration_seconds=arbitration_seconds
     )
+    bank = PortfolioBank(portfolio_bank_settings.starting_balance_usd)
 
     tasks = [
         asyncio.create_task(
@@ -92,6 +94,7 @@ async def run_all_bots(
                 trade_history=trade_history,
                 arbiter=arbiter,
                 balance_service=balance_service,
+                bank=bank,
                 listener_config=listener_config,
                 evaluate_every_seconds=evaluate_every_seconds,
                 retry_seconds=retry_seconds,
@@ -118,6 +121,7 @@ async def _run_one_bot(
     trade_history: TradeHistory,
     arbiter: TradingSlotArbiter,
     balance_service: BalanceService,
+    bank: PortfolioBank,
     listener_config: ListenerConfig,
     evaluate_every_seconds: float,
     retry_seconds: float,
@@ -139,6 +143,7 @@ async def _run_one_bot(
         instance.strategy_key,
         settings=instance.strategy_settings,
         state_path=state_path,
+        bank=bank,
     )
     config = get_market_config(instance.market_key)
     outcome_catalog = OutcomeCatalog(market_key=config.key, window_seconds=config.window_seconds)
@@ -154,6 +159,7 @@ async def _run_one_bot(
             outcome_catalog=outcome_catalog,
             arbiter=arbiter,
             balance_service=balance_service,
+            bank=bank,
             bot_id=instance.bot_id,
             retry_seconds=retry_seconds,
             strategy_key=instance.strategy_key,
@@ -174,3 +180,4 @@ async def _run_one_bot(
         if arbiter.holder_id() == instance.bot_id:
             with contextlib.suppress(Exception):
                 await arbiter.release(instance.bot_id)
+                log_trade_event("Trading slot released", event="slot_released", reason="bot_fatal")

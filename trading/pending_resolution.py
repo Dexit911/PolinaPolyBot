@@ -10,10 +10,14 @@ a permanently-pending row in the Stats tab.
 
 The persisted ledger isn't the only thing waiting on a late resolution,
 though: the running strategy's own on_session_resolved() hook (e.g. a
-martingale sizer's bookkeeping about its own bet) needs the same answer.
-strategy/market_key are optional so a caller that doesn't have a live
-strategy running yet can still fix up the ledger alone; pass both, as
-bot/loop.py does, to keep the strategy's own state caught up too.
+martingale sizer's bookkeeping about its own bet) needs the same answer,
+and so does the shared trading/funds.py::PortfolioBank -- this is one of
+the two places (the other is bot/loop.py's own immediate-resolution path)
+where a trade's realized P&L becomes official and gets recorded into it.
+strategy/market_key/bank are all optional so a caller that doesn't have a
+live bot context yet can still fix up the ledger alone; pass all three, as
+bot/loop.py does, to keep the strategy's own state and the shared bank
+caught up too.
 
 With multiple bots sharing one ledger (see trading/instances.py), a
 pending record only gets retried by the bot it actually belongs to:
@@ -37,6 +41,7 @@ from pathlib import Path
 from bot.logging_setup import log_trade_event
 from configs.market_config import get_market_config
 from strategies.base import BaseStrategy
+from trading.funds import PortfolioBank
 from trading.outcome_resolution import resolve_session_outcome
 from trading.trade_history import (
     DEFAULT_TRADE_HISTORY_PATH,
@@ -80,6 +85,7 @@ async def retry_pending_resolutions(
     bot_id: str | None = None,
     strategy: BaseStrategy | None = None,
     market_key: str | None = None,
+    bank: PortfolioBank | None = None,
     path: Path = DEFAULT_TRADE_HISTORY_PATH,
 ) -> None:
     """Re-check Gamma for every still-pending session belonging to this
@@ -140,6 +146,8 @@ async def retry_pending_resolutions(
             profit_usd = compute_pnl_usd(
                 entry_price=record.entry_price, amount_usd=record.amount_usd, won=won
             )
+        if bank is not None and profit_usd is not None:
+            bank.record_realized_pnl(profit_usd)
         note = strategy.on_session_resolved(
             traded=True,
             won=won,

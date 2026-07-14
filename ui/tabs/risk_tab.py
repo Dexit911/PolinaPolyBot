@@ -1,12 +1,14 @@
-"""Risk tab: edits configs/risk_config.py::DEFAULT_RISK_SETTINGS and
-configs/trading_config.py::DEFAULT_TRADING_SETTINGS.
+"""Risk tab: edits configs/risk_config.py::DEFAULT_RISK_SETTINGS,
+configs/trading_config.py::DEFAULT_TRADING_SETTINGS, and configs/
+portfolio_bank_config.py::DEFAULT_PORTFOLIO_BANK_SETTINGS.
 
-Two separate settings objects on one tab, on purpose -- RiskSettings (the
-wallet-balance circuit breaker) and TradingSettings (per-trade/per-session
-caps) are different concerns with different backend homes (trading/
-risk_rules.py vs trading/settings.py); grouping them here is just a UI
-convenience, not a merge of the two types. Save writes both files; each
-has its own independent Save-writer call.
+Three separate settings objects on one tab, on purpose -- RiskSettings
+(the wallet-balance circuit breaker), TradingSettings (per-trade/per-
+session caps), and PortfolioBankSettings (the shared bankroll bet sizing
+draws from, trading/funds.py::PortfolioBank) are different concerns with
+different backend homes; grouping them here is just a UI convenience, not
+a merge of the types. Save writes all three files; each has its own
+independent Save-writer call.
 
 Deliberately does NOT expose RiskSettings.max_consecutive_losses -- that
 field only ever fed trading/instances.py::default_instance_from_legacy_
@@ -26,13 +28,17 @@ from datetime import datetime
 from decimal import InvalidOperation
 from tkinter import ttk
 
+import configs.portfolio_bank_config as portfolio_bank_config_module
 import configs.risk_config as risk_config_module
 import configs.trading_config as trading_config_module
+from trading.funds import PortfolioBankSettings
 from trading.risk_rules import RiskSettings
 from trading.settings import TradingSettings
 from ui.config_writer import (
+    PORTFOLIO_BANK_CONFIG_PATH,
     RISK_CONFIG_PATH,
     TRADING_CONFIG_PATH,
+    render_portfolio_bank_config,
     render_risk_config,
     render_trading_config,
     write_config_file,
@@ -71,13 +77,19 @@ class RiskTab(ttk.Frame):
         )
         self._max_live_trade_usd = labeled_entry(trading_limits, 1, t("Max live trade (USD)"))
 
+        portfolio_bank = ttk.LabelFrame(self, text=t("Portfolio bank"))
+        portfolio_bank.grid(row=4, column=0, columnspan=2, sticky="w", pady=(10, 4))
+        self._bank_starting_balance = labeled_entry(
+            portfolio_bank, 0, t("Starting balance (USD)")
+        )
+
         ttk.Button(self, text=t("Save"), command=self._on_save).grid(
-            row=4, column=0, sticky="w", padx=6, pady=(10, 3)
+            row=5, column=0, sticky="w", padx=6, pady=(10, 3)
         )
         ttk.Button(self, text=t("Reload from file"), command=self.reload).grid(
-            row=4, column=1, sticky="w", padx=6, pady=(10, 3)
+            row=5, column=1, sticky="w", padx=6, pady=(10, 3)
         )
-        self._status = StatusLabel(self, row=5)
+        self._status = StatusLabel(self, row=6)
 
     def reload(self) -> None:
         try:
@@ -109,6 +121,20 @@ class RiskTab(ttk.Frame):
         self._max_live_trade_usd.insert(
             0, decimal_to_entry_text(trading_settings.max_live_trade_usd)
         )
+
+        try:
+            importlib.reload(portfolio_bank_config_module)
+            bank_settings = portfolio_bank_config_module.DEFAULT_PORTFOLIO_BANK_SETTINGS
+        except Exception as exc:
+            self._status.show_error(
+                t("Could not load configs/portfolio_bank_config.py: {exc}", exc=exc)
+            )
+            return
+
+        self._bank_starting_balance.delete(0, "end")
+        self._bank_starting_balance.insert(
+            0, decimal_to_entry_text(bank_settings.starting_balance_usd)
+        )
         self._status.clear()
 
     def _on_save(self) -> None:
@@ -131,6 +157,11 @@ class RiskTab(ttk.Frame):
                     self._max_live_trade_usd.get(), t("Max live trade (USD)")
                 ),
             )
+            bank_settings = PortfolioBankSettings(
+                starting_balance_usd=parse_decimal(
+                    self._bank_starting_balance.get(), t("Starting balance (USD)")
+                ),
+            )
         except (InvalidOperation, ValueError, TypeError) as exc:
             self._status.show_error(str(exc))
             return
@@ -138,6 +169,9 @@ class RiskTab(ttk.Frame):
         try:
             write_config_file(RISK_CONFIG_PATH, render_risk_config(settings))
             write_config_file(TRADING_CONFIG_PATH, render_trading_config(trading_settings))
+            write_config_file(
+                PORTFOLIO_BANK_CONFIG_PATH, render_portfolio_bank_config(bank_settings)
+            )
         except OSError as exc:
             self._status.show_error(t("Could not write file: {exc}", exc=exc))
             return

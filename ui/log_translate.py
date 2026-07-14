@@ -102,6 +102,12 @@ _WHOLE_MESSAGE_RULES: list[tuple[re.Pattern[str], str]] = [
         re.compile(r"^Skipping trade: price difference moved from (?P<from>-?[\d.]+) to (?P<to>-?[\d.]+), past price_difference_slippage (?P<allow>[\d.]+)$"),
         r"Сделка пропущена: разница цен изменилась с \g<from> до \g<to>, превышен допуск price_difference_slippage \g<allow>",
     ),
+    (
+        re.compile(r"^Skipping trade: trading slot unavailable \((?P<reason>.+)\)$"),
+        r"Сделка пропущена: торговый слот занят (\g<reason>)",
+    ),
+    (re.compile(r"^Trading slot claimed$"), "Торговый слот занят этим ботом"),
+    (re.compile(r"^Trading slot released$"), "Торговый слот освобождён"),
     # trading/pending_resolution.py -- the slow, Gamma-confirmed Stats ledger
     # path, distinct from the outcome catalog lines below.
     (

@@ -20,6 +20,7 @@ from strategies.base import BaseStrategy
 from strategies.candle_streak import CandleStreakSettings, CandleStreakStrategy
 from strategies.polina import PolinaSettings, PolinaStrategy
 from strategies.result import StrategyResult
+from trading.funds import PortfolioBank
 
 
 class _BareStrategy(BaseStrategy):
@@ -51,12 +52,15 @@ def _make_polina() -> PolinaStrategy:
 def _make_candle_streak(tmp_path) -> CandleStreakStrategy:
     settings = CandleStreakSettings(
         streak_length=3,
-        start_trade_amount_usd=Decimal("100"),
         bet_percent=Decimal("0.05"),
         max_doublings=3,
         buy_slippage=Decimal("0.05"),
     )
-    return CandleStreakStrategy(settings=settings, state_path=tmp_path / "state.json")
+    return CandleStreakStrategy(
+        settings=settings,
+        bank=PortfolioBank(Decimal("100")),
+        state_path=tmp_path / "state.json",
+    )
 
 
 def test_polina_does_not_require_boundary_prep():

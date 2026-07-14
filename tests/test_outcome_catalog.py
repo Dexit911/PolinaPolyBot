@@ -95,6 +95,45 @@ def test_gap_fills_none_for_every_skipped_window():
     assert catalog.outcomes == [Outcome.UP, Outcome.NONE, Outcome.NONE, Outcome.NONE]
 
 
+def test_pending_gap_start_ts_values_returns_only_none_entries():
+    catalog = make_catalog()
+    catalog.record_anchor_price(start_ts=1000, price=Decimal("100"))
+    catalog.record_anchor_price(start_ts=1300, price=Decimal("105"))  # 1000 -> UP
+
+    # 1900 arrives instead of 1600 -- 1300 and 1600 both become gaps.
+    catalog.record_anchor_price(start_ts=1900, price=Decimal("110"))
+
+    assert catalog.pending_gap_start_ts_values() == (1300, 1600)
+
+
+def test_repair_gap_patches_a_none_entry_and_tags_it_gamma():
+    catalog = make_catalog()
+    catalog.record_anchor_price(start_ts=1000, price=Decimal("100"))
+    catalog.record_anchor_price(start_ts=1300, price=Decimal("105"))  # 1000 -> UP
+    catalog.record_anchor_price(start_ts=1900, price=Decimal("110"))  # gaps: 1300, 1600
+
+    assert catalog.repair_gap(start_ts=1300, outcome=Outcome.DOWN) is True
+
+    assert catalog.pending_gap_start_ts_values() == (1600,)
+    assert catalog.all_with_start_ts(most_recent_start_ts=1600) == (
+        (1000, Outcome.UP, OutcomeSource.RTDS),
+        (1300, Outcome.DOWN, OutcomeSource.GAMMA),
+        (1600, Outcome.NONE, OutcomeSource.RTDS),
+    )
+
+
+def test_repair_gap_is_a_noop_for_an_already_resolved_or_unknown_start_ts():
+    catalog = make_catalog()
+    catalog.record_anchor_price(start_ts=1000, price=Decimal("100"))
+    catalog.record_anchor_price(start_ts=1300, price=Decimal("105"))  # 1000 -> UP
+
+    # Already resolved (not a gap) -- refuses to overwrite a real answer.
+    assert catalog.repair_gap(start_ts=1000, outcome=Outcome.DOWN) is False
+    # Never existed in the catalog at all.
+    assert catalog.repair_gap(start_ts=9999, outcome=Outcome.UP) is False
+    assert catalog.outcomes == [Outcome.UP]
+
+
 def test_duplicate_or_earlier_start_ts_is_ignored():
     catalog = make_catalog()
     catalog.record_anchor_price(start_ts=1000, price=Decimal("100"))

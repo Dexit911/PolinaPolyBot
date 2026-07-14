@@ -206,6 +206,11 @@ RU: dict[str, str] = {
     "Settings": "Настройки",
     "Logs": "Логи",
 
+    # --- slot status bar ---
+    "No bot is currently trading yet": "Пока ни один бот не торгует",
+    "Active: {bot_id}": "Активен: {bot_id}",
+    "Waiting: {bot_ids}": "Ожидают: {bot_ids}",
+
     # --- roster ---
     "Bot": "Бот",
     "On": "Вкл",

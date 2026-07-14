@@ -10,6 +10,7 @@ from bot.logging_setup import configure_logging, log_trade_event
 from bot.process_lock import BotAlreadyRunningError, ProcessLock
 from bot.supervisor import run_all_bots
 from configs.market_config import MARKET_CONFIGS
+from configs.portfolio_bank_config import DEFAULT_PORTFOLIO_BANK_SETTINGS
 from configs.risk_config import DEFAULT_RISK_SETTINGS
 from configs.trading_config import DEFAULT_TRADING_SETTINGS
 from market.listeners import ListenerConfig
@@ -142,6 +143,7 @@ async def main() -> None:
             executor=executor,
             trade_history=trade_history,
             risk_settings=DEFAULT_RISK_SETTINGS,
+            portfolio_bank_settings=DEFAULT_PORTFOLIO_BANK_SETTINGS,
             listener_config=listener_config,
             evaluate_every_seconds=args.evaluate_every_seconds,
             retry_seconds=args.retry_seconds,

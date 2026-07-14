@@ -9,8 +9,10 @@ Easy idea:
     so the current state is visible/inspectable on disk -- but per
     explicit user instruction, CandleStreakStrategy.__init__ always
     starts from a fresh CandleStreakState() rather than loading this
-    file, so a process restart always resets to $0 cumulative profit
-    with no pending bet, even mid-recovery-cycle.
+    file, so a process restart always resets to no pending bet, even
+    mid-recovery-cycle. Bet sizing itself no longer lives here at all --
+    see trading/funds.py::PortfolioBank, the shared bankroll every bot's
+    fresh-cycle bet is sized against.
 
 Why a plain JSON file, not trading/trade_history.py's .jsonl pattern:
     trade_history.jsonl is an append-only log of many records, growing
@@ -51,7 +53,6 @@ class CandleStreakState:
     the file it's saved to.
     """
 
-    cumulative_profit: Decimal = Decimal("0")
     pending_direction: Outcome | None = None
     pending_bet_amount: Decimal | None = None
     pending_entry_price: Decimal | None = None
@@ -65,7 +66,6 @@ class CandleStreakState:
 
     def to_json_dict(self) -> dict:
         return {
-            "cumulative_profit": str(self.cumulative_profit),
             "pending_direction": (
                 self.pending_direction.value if self.pending_direction is not None else None
             ),

@@ -26,13 +26,26 @@ from typing import Any
 
 from configs.candle_streak_config import DEFAULT_CANDLE_STREAK_SETTINGS
 from configs.polina_config import DEFAULT_POLINA_SETTINGS
+from configs.portfolio_bank_config import DEFAULT_PORTFOLIO_BANK_SETTINGS
 from strategies.base import BaseStrategy
 from strategies.candle_streak import CandleStreakSettings, CandleStreakStrategy
 from strategies.polina import PolinaSettings, PolinaStrategy
+from trading.funds import PortfolioBank
 
+# Only ever used for their *keys* (UI dropdown choices, membership checks
+# -- see trading/instances.py::validate_instances, ui/tabs/roster.py) --
+# build_strategy() below is the real, bank-aware construction path every
+# actual run uses. candle_streak's factory still needs a bank to satisfy
+# CandleStreakStrategy's constructor if ever called directly; it gets its
+# own throwaway one rather than sharing the real multi-bot roster's,
+# since a caller reaching for this dict-of-factories has no roster
+# context to share anyway.
 STRATEGY_FACTORIES: dict[str, Callable[[], BaseStrategy]] = {
     "polina": lambda: PolinaStrategy(settings=DEFAULT_POLINA_SETTINGS),
-    "candle_streak": lambda: CandleStreakStrategy(settings=DEFAULT_CANDLE_STREAK_SETTINGS),
+    "candle_streak": lambda: CandleStreakStrategy(
+        settings=DEFAULT_CANDLE_STREAK_SETTINGS,
+        bank=PortfolioBank(DEFAULT_PORTFOLIO_BANK_SETTINGS.starting_balance_usd),
+    ),
 }
 
 # Same keys as STRATEGY_FACTORIES, but the class itself rather than an
@@ -65,6 +78,7 @@ def build_strategy(
     *,
     settings: Any | None = None,
     state_path: Path | None = None,
+    bank: PortfolioBank | None = None,
 ) -> BaseStrategy:
     """Build one strategy instance.
 
@@ -72,6 +86,11 @@ def build_strategy(
     single-bot behavior); state_path=None uses CandleStreakStrategy's own
     default file path and is ignored by strategies that don't persist
     state. Both are per-bot overrides for a multi-instance manifest.
+
+    bank is the shared trading/funds.py::PortfolioBank every bot's task
+    constructs once and passes through here -- required for
+    "candle_streak" (its bet sizing reads it directly), ignored by
+    strategies that don't use it (e.g. "polina").
     """
     if key not in STRATEGY_FACTORIES:
         available = ", ".join(sorted(STRATEGY_FACTORIES))
@@ -80,9 +99,11 @@ def build_strategy(
     resolved_settings = _DEFAULT_SETTINGS[key] if settings is None else settings
 
     if key == "candle_streak":
+        if bank is None:
+            raise ValueError("build_strategy(\"candle_streak\", ...) requires bank")
         kwargs: dict[str, Any] = {}
         if state_path is not None:
             kwargs["state_path"] = state_path
-        return CandleStreakStrategy(settings=resolved_settings, **kwargs)
+        return CandleStreakStrategy(settings=resolved_settings, bank=bank, **kwargs)
 
     return STRATEGY_CLASSES[key](settings=resolved_settings)

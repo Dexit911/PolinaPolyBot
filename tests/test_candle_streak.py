@@ -8,13 +8,20 @@ logs/candle_streak_state.json.
 Covers the actual rules this strategy is built to (each confirmed with
 the user during design, several already exercised interactively before
 being turned into permanent tests here): streak detection including a
-NONE breaking a streak, fresh-bet sizing off start_trade_amount_usd +
-cumulative_profit, win banking profit and going idle, loss doubling the
+NONE breaking a streak, fresh-bet sizing off the shared PortfolioBank's
+current balance, win banking profit and going idle, loss doubling the
 exact dollar amount, the max_doublings give-up cap, immediate
 re-eligibility after giving up (no cooldown), the same-session
 re-evaluation guard, and state always resetting fresh on every restart
 (explicit user choice: even a mid-recovery-cycle pending bet is dropped,
 never resumed from disk).
+
+CandleStreakStrategy itself never writes to the bank (see trading/
+funds.py::PortfolioBank's docstring on why -- only bot/loop.py's
+Gamma-confirmed settlement path may, to avoid double-counting a trade's
+P&L). Tests that need the bank to reflect an earlier win/loss call
+bank.record_realized_pnl(...) directly, standing in for what that
+orchestration layer would have done.
 """
 
 from decimal import Decimal
@@ -24,6 +31,7 @@ import pytest
 from market.state import MarketSnapshot
 from strategies.candle_streak import CandleStreakSettings, CandleStreakStrategy
 from strategies.types import Outcome
+from trading.funds import PortfolioBank
 
 DEFAULT_ASK = Decimal("0.5")
 
@@ -31,7 +39,6 @@ DEFAULT_ASK = Decimal("0.5")
 def make_settings(**overrides) -> CandleStreakSettings:
     defaults = dict(
         streak_length=3,
-        start_trade_amount_usd=Decimal("100"),
         bet_percent=Decimal("0.05"),
         max_doublings=3,
         buy_slippage=Decimal("0.05"),
@@ -40,9 +47,10 @@ def make_settings(**overrides) -> CandleStreakSettings:
     return CandleStreakSettings(**defaults)
 
 
-def make_strategy(tmp_path, **setting_overrides) -> CandleStreakStrategy:
+def make_strategy(tmp_path, *, bank: PortfolioBank | None = None, **setting_overrides) -> CandleStreakStrategy:
     return CandleStreakStrategy(
         settings=make_settings(**setting_overrides),
+        bank=bank if bank is not None else PortfolioBank(Decimal("100")),
         state_path=tmp_path / "candle_streak_state.json",
     )
 
@@ -92,8 +100,9 @@ def test_none_in_the_window_breaks_the_streak(tmp_path):
     assert result.order is None
 
 
-def test_streak_triggers_a_contrarian_bet_sized_off_start_amount(tmp_path):
-    strategy = make_strategy(tmp_path, start_trade_amount_usd=Decimal("100"), bet_percent=Decimal("0.05"))
+def test_streak_triggers_a_contrarian_bet_sized_off_bank_balance(tmp_path):
+    bank = PortfolioBank(Decimal("100"))
+    strategy = make_strategy(tmp_path, bank=bank, bet_percent=Decimal("0.05"))
     result = strategy.evaluate(snapshot("s1", (Outcome.UP, Outcome.UP, Outcome.UP)))
 
     assert result.order is not None
@@ -124,8 +133,8 @@ def test_same_session_reevaluation_does_not_place_a_second_bet(tmp_path):
 
 
 def test_loss_doubles_the_exact_dollar_amount(tmp_path):
-    strategy = make_strategy(tmp_path, start_trade_amount_usd=Decimal("100"), bet_percent=Decimal("0.05"))
-    # Trigger: 3 UP -> bet DOWN $5.
+    strategy = make_strategy(tmp_path, bet_percent=Decimal("0.05"))
+    # Trigger: 3 UP -> bet DOWN $5 (5% of the $100 bank).
     strategy.evaluate(snapshot("s1", (Outcome.UP, Outcome.UP, Outcome.UP)))
 
     # Next session: history still ends in UP -> our DOWN bet lost.
@@ -136,8 +145,8 @@ def test_loss_doubles_the_exact_dollar_amount(tmp_path):
     assert result.order.amount_usd == Decimal("10.00")
 
 
-def test_win_banks_profit_and_returns_to_idle(tmp_path):
-    strategy = make_strategy(tmp_path, start_trade_amount_usd=Decimal("100"), bet_percent=Decimal("0.05"))
+def test_win_returns_to_idle(tmp_path):
+    strategy = make_strategy(tmp_path, bet_percent=Decimal("0.05"))
     strategy.evaluate(snapshot("s1", (Outcome.UP, Outcome.UP, Outcome.UP)))  # bet DOWN $5
 
     # Next session: history ends in DOWN -> our DOWN bet won.
@@ -145,8 +154,7 @@ def test_win_banks_profit_and_returns_to_idle(tmp_path):
 
     assert result.order is None
     assert strategy._pending_direction is None
-    # amount_usd=5 at ask 0.5 -> profit = 5 * (1/0.5 - 1) = 5
-    assert strategy._cumulative_profit == Decimal("5")
+    assert "won" in result.reason.lower()
 
 
 def test_max_doublings_gives_up_and_returns_to_idle(tmp_path):
@@ -167,26 +175,30 @@ def test_giving_up_allows_immediate_fresh_cycle_against_same_streak(tmp_path):
     """Confirmed design choice: no cooldown after giving up -- if the
     market's real streak is still extended (why we kept losing), the
     very next session can start a brand new, non-doubled cycle against
-    it right away, freshly sized off the now-lower cumulative_profit --
+    it right away, freshly sized off the shared bank's current balance --
     not a further-doubled continuation of the cycle we just gave up on.
     """
+    bank = PortfolioBank(Decimal("100"))
     strategy = make_strategy(
-        tmp_path, streak_length=2, max_doublings=1,
-        start_trade_amount_usd=Decimal("100"), bet_percent=Decimal("0.05"),
+        tmp_path, bank=bank, streak_length=2, max_doublings=1, bet_percent=Decimal("0.05"),
     )
     losing_history = (Outcome.UP, Outcome.UP)
 
-    strategy.evaluate(snapshot("s1", losing_history))  # trigger: bet DOWN $5, lost -> profit -5
-    strategy.evaluate(snapshot("s2", losing_history))  # loss -> double to $10, lost -> profit -15
+    strategy.evaluate(snapshot("s1", losing_history))  # trigger: bet DOWN $5, lost
+    # Stand in for bot/loop.py's Gamma-confirmed settlement path, the only
+    # thing that ever updates the shared bank (see module docstring).
+    bank.record_realized_pnl(Decimal("-5"))
+    strategy.evaluate(snapshot("s2", losing_history))  # loss -> double to $10, lost
+    bank.record_realized_pnl(Decimal("-10"))
     give_up = strategy.evaluate(snapshot("s3", losing_history))  # loss -> exceeds cap, give up
 
     assert give_up.order is None
-    assert strategy._cumulative_profit == Decimal("-15")
+    assert bank.current_balance() == Decimal("85")
 
     result = strategy.evaluate(snapshot("s4", losing_history))  # still extended -> fresh bet
 
     assert result.order is not None
-    # Fresh sizing: 5% of (start_trade_amount_usd + cumulative_profit) = 5% of 85 = 4.25,
+    # Fresh sizing: 5% of the bank's current balance = 5% of 85 = 4.25,
     # not a doubled continuation (which would be $20).
     assert result.order.amount_usd == Decimal("4.25")
 
@@ -229,26 +241,27 @@ def test_state_always_resets_on_restart(tmp_path):
     """
     state_path = tmp_path / "candle_streak_state.json"
     settings = make_settings(streak_length=2)
+    bank = PortfolioBank(Decimal("100"))
 
-    strategy = CandleStreakStrategy(settings=settings, state_path=state_path)
+    strategy = CandleStreakStrategy(settings=settings, bank=bank, state_path=state_path)
     strategy.evaluate(snapshot("s1", (Outcome.UP, Outcome.UP)))  # places a bet, persists state
 
     assert strategy._pending_direction is not None
 
     # Simulate a restart: brand new instance, same settings, same file.
-    resumed = CandleStreakStrategy(settings=settings, state_path=state_path)
+    resumed = CandleStreakStrategy(settings=settings, bank=bank, state_path=state_path)
 
     assert resumed._pending_direction is None
     assert resumed._pending_bet_amount is None
-    assert resumed._cumulative_profit == Decimal("0")
     assert resumed._doublings_so_far == 0
 
 
 def test_missing_state_file_starts_fresh_and_idle(tmp_path):
     strategy = CandleStreakStrategy(
-        settings=make_settings(), state_path=tmp_path / "does_not_exist.json"
+        settings=make_settings(),
+        bank=PortfolioBank(Decimal("100")),
+        state_path=tmp_path / "does_not_exist.json",
     )
-    assert strategy._cumulative_profit == Decimal("0")
     assert strategy._pending_direction is None
 
 
@@ -281,18 +294,18 @@ def test_warning_when_pending_bet_confirmed_much_later_than_scheduled(tmp_path):
     # The actual decision (this was a win: bet UP, outcome UP) is untouched.
     assert result.order is None
     assert strategy._pending_direction is None
-    assert strategy._cumulative_profit > 0
 
 
 def test_pending_placed_at_start_does_not_survive_a_restart(tmp_path):
     state_path = tmp_path / "candle_streak_state.json"
     settings = make_settings(streak_length=2)
+    bank = PortfolioBank(Decimal("100"))
 
-    strategy = CandleStreakStrategy(settings=settings, state_path=state_path)
+    strategy = CandleStreakStrategy(settings=settings, bank=bank, state_path=state_path)
     strategy.evaluate(snapshot("s1", (Outcome.UP, Outcome.UP), window_start=0))
     assert strategy._pending_placed_at_start == 0
 
-    resumed = CandleStreakStrategy(settings=settings, state_path=state_path)
+    resumed = CandleStreakStrategy(settings=settings, bank=bank, state_path=state_path)
     assert resumed._pending_placed_at_start is None
 
     # Resumed instance is idle, so this starts a brand new streak check,

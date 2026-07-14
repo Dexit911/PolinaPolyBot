@@ -327,6 +327,15 @@ async def _execute_trade_signal(
         )
         return
 
+    if claim.reason == "granted":
+        # Only a genuinely new grant, not "already holding" (a mid-cycle
+        # strategy re-claiming across sessions) -- see trading/funds.py::
+        # TradingSlotArbiter.try_claim(). Lets a UI (ui/log_hub.py) derive
+        # "who holds the slot right now" from the log stream alone, since
+        # the arbiter itself is in-process and never crosses the bot
+        # subprocess boundary (see ui/bot_process.py).
+        log_trade_event("Trading slot claimed", event="slot_claimed")
+
     execution_result = await executor.execute(order)
 
     if execution_result.success:
@@ -355,6 +364,7 @@ async def _execute_trade_signal(
         # -- that case releases the normal way, once the cycle actually
         # closes.
         await arbiter.release(bot_id)
+        log_trade_event("Trading slot released", event="slot_released")
 
 
 async def run_market_session(
@@ -414,35 +424,36 @@ async def run_market_session(
     )
     live_state.update_market_history(tuple(outcome for _, outcome in history_entries))
 
-    # Only for strategies that actually declared they want this -- logging
+    # Only for strategies that actually declared they want this -- printing
     # a catalog snapshot for one that never reads market_history at all
-    # (e.g. Polina) would just be noise about a list nobody's using. Logs
-    # everything currently held, not just the strategy's own configured
-    # depth -- this is for a person watching what the catalog itself is
-    # doing, independent of any one strategy's own settings.
+    # (e.g. Polina) would just be noise about a list nobody's using.
     if LiveFeed.MARKET_HISTORY in required_feeds:
         catalog_entries = outcome_catalog.all_with_start_ts(
             most_recent_start_ts=most_recent_start_ts
         )
+        # Console-only (print, not log_outcome_event) and capped to the
+        # last 10 -- a person watching wants a glance at the history the
+        # catalog is currently holding, not the whole list dumped into
+        # logs/outcomes.log every session, for every bot.
+        recent_entries = catalog_entries[-10:]
         catalog_text = (
             ", ".join(
                 f"{outcome.value.upper()}[{source.value}]: "
                 f"{et_iso_from_seconds(start_ts + config.window_seconds)}"
-                for start_ts, outcome, source in catalog_entries
+                for start_ts, outcome, source in recent_entries
             )
-            if catalog_entries
+            if recent_entries
             else "(empty)"
         )
-        log_outcome_event(
-            f"Catalog going into {live_state.market_slug}: {catalog_text}",
-            event="catalog_snapshot",
-            market_slug=live_state.market_slug,
-            count=len(catalog_entries),
+        print(
+            f"[{bot_id}] Catalog going into {live_state.market_slug}, "
+            f"last {len(recent_entries)}: {catalog_text}"
         )
 
-        # UI-only, separate from the log line above -- see trading/
-        # outcome_catalog/ui_snapshot.py for why this needs its own file
-        # rather than the Run tab parsing the log text.
+        # UI-only -- see trading/outcome_catalog/ui_snapshot.py for why
+        # this needs its own file rather than the Run tab parsing console
+        # output; unrelated to the print above, keeps the full list for
+        # the Run tab's outcome strip regardless of the console's cap.
         save_outcome_catalog_snapshot(
             catalog_entries, window_seconds=config.window_seconds, path=snapshot_path
         )

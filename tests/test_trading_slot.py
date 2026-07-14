@@ -11,7 +11,7 @@ import asyncio
 import functools
 from decimal import Decimal
 
-from trading.funds import BalanceService, TradingSlotArbiter
+from trading.funds import BalanceService, PortfolioBank, TradingSlotArbiter
 from trading.risk_rules import RiskSettings
 
 
@@ -166,12 +166,15 @@ def test_candle_streak_has_open_trade_cycle_tracks_pending_state(tmp_path):
 
     settings = CandleStreakSettings(
         streak_length=3,
-        start_trade_amount_usd=Decimal("10"),
         bet_percent=Decimal("0.1"),
         max_doublings=2,
         buy_slippage=Decimal("0.02"),
     )
-    strategy = CandleStreakStrategy(settings=settings, state_path=tmp_path / "state.json")
+    strategy = CandleStreakStrategy(
+        settings=settings,
+        bank=PortfolioBank(Decimal("10")),
+        state_path=tmp_path / "state.json",
+    )
     assert strategy.has_open_trade_cycle is False
 
     strategy._pending_direction = None

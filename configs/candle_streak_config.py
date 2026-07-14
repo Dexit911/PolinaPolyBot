@@ -10,7 +10,6 @@ from strategies.candle_streak import CandleStreakSettings
 
 DEFAULT_CANDLE_STREAK_SETTINGS = CandleStreakSettings(
     streak_length=3,
-    start_trade_amount_usd=Decimal("100"),
     bet_percent=Decimal("0.05"),
     max_doublings=4,
     buy_slippage=Decimal("0.10"),

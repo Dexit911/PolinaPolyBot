@@ -56,7 +56,6 @@ _POLINA_FIELDS = (
 )
 _CANDLE_STREAK_FIELDS = (
     ("streak_length", "Streak length", True),
-    ("start_trade_amount_usd", "Start trade amount (USD)", False),
     ("bet_percent", "Bet percent (0-1)", False),
     ("max_doublings", "Max doublings", True),
     ("buy_slippage", "Buy slippage", False),

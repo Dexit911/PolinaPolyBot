@@ -54,6 +54,23 @@ GUI readiness:
                                  pending_resolution.py)
         strategy_state       -- reason (a strategy's own on_session_resolved()
                                  note about its cross-session state, if any)
+        slot_claimed          -- (see trading/funds.py::TradingSlotArbiter) --
+                                 this bot just won the shared trading slot;
+                                 only logged for a genuinely new grant, not a
+                                 mid-cycle strategy re-confirming a slot it
+                                 already holds
+        slot_blocked           -- reason (a lower-priority or simultaneous
+                                 claim was denied -- reason is either
+                                 "slot_held_by:<holder>" or a same-window
+                                 arbitration loss)
+        slot_released           -- reason (optional; set for the supervisor's
+                                 crash-cleanup release, e.g. "bot_fatal") --
+                                 this bot gave up the slot, normally or after
+                                 a fatal crash
+        ui/log_hub.py derives "who holds the slot right now" and "who's
+        recently been blocked" purely from these three events in the log
+        stream (see its own docstring) -- the arbiter itself never crosses
+        the bot subprocess boundary (see ui/bot_process.py).
 
 Third logger tree, diagnostics (parent name DIAGNOSTICS_LOGGER_NAME,
 "diagnostics"):

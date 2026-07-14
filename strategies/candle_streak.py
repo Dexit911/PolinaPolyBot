@@ -41,6 +41,7 @@ from strategies.candle_streak_state import (
 )
 from strategies.result import OrderIntent, StrategyResult
 from strategies.types import Outcome, OrderSide, TimeInForce
+from trading.funds import PortfolioBank
 from trading.trade_history import compute_pnl_usd
 
 # How many window-lengths late a pending bet's confirmation can be before
@@ -56,11 +57,9 @@ class CandleStreakSettings:
     # How many consecutive same-direction outcomes trigger a contrarian bet.
     streak_length: int
 
-    # Base capital reference for a fresh cycle's bet sizing.
-    start_trade_amount_usd: Decimal
-
-    # Fraction of (start_trade_amount_usd + cumulative_profit) staked on
-    # a fresh cycle's first bet -- e.g. 0.05 for 5%.
+    # Fraction of the shared PortfolioBank's current balance staked on a
+    # fresh cycle's first bet -- e.g. 0.05 for 5%. See trading/funds.py::
+    # PortfolioBank.
     bet_percent: Decimal
 
     # Recovery attempts (doublings) allowed after a loss before giving up.
@@ -72,7 +71,6 @@ class CandleStreakSettings:
 
     def __post_init__(self) -> None:
         decimals = {
-            "start_trade_amount_usd": self.start_trade_amount_usd,
             "bet_percent": self.bet_percent,
             "buy_slippage": self.buy_slippage,
         }
@@ -91,9 +89,6 @@ class CandleStreakSettings:
             raise TypeError("max_doublings must be an int")
         if self.max_doublings < 0:
             raise ValueError("max_doublings must be 0 or greater")
-
-        if self.start_trade_amount_usd <= 0:
-            raise ValueError("start_trade_amount_usd must be greater than 0")
 
         if not (Decimal("0") < self.bet_percent <= Decimal("1")):
             raise ValueError("bet_percent must be greater than 0 and at most 1")
@@ -117,19 +112,19 @@ class CandleStreakStrategy(BaseStrategy):
         self,
         settings: CandleStreakSettings,
         *,
+        bank: PortfolioBank,
         state_path: Path = DEFAULT_CANDLE_STREAK_STATE_PATH,
     ) -> None:
         self.settings = settings
+        self._bank = bank
         self._state_path = state_path
 
         # Deliberately always fresh, never loaded from disk -- per explicit
-        # user instruction, every process restart starts CandleStreak at
-        # $0 cumulative profit with no pending bet, even mid-recovery-cycle.
-        # The file is still written on every state change (see _persist())
-        # purely so the current state is visible on disk; it's just never
-        # read back.
+        # user instruction, every process restart starts CandleStreak with
+        # no pending bet, even mid-recovery-cycle. The file is still
+        # written on every state change (see _persist()) purely so the
+        # current state is visible on disk; it's just never read back.
         state = CandleStreakState()
-        self._cumulative_profit = state.cumulative_profit
         self._pending_direction = state.pending_direction
         self._pending_bet_amount = state.pending_bet_amount
         self._pending_entry_price = state.pending_entry_price
@@ -226,24 +221,23 @@ class CandleStreakStrategy(BaseStrategy):
         return self._handle_loss(market)
 
     def _bank_win(self) -> StrategyResult:
+        # compute_pnl_usd here is only for this log line -- it never feeds
+        # trading/funds.py::PortfolioBank, since bot/loop.py already
+        # records this same trade's realized P&L once Gamma confirms it
+        # (see PortfolioBank's own docstring on why double-counting would
+        # result from also recording it here from this faster, self-
+        # computed signal).
         profit = compute_pnl_usd(
             entry_price=self._pending_entry_price,
             amount_usd=self._pending_bet_amount,
             won=True,
         )
-        self._cumulative_profit += profit
-        reason = f"Streak bet won: banked ${profit}, cumulative profit ${self._cumulative_profit}"
+        reason = f"Streak bet won: banked ${profit}"
         self._reset_to_idle()
         self._persist()
         return StrategyResult(reason=reason, order=None)
 
     def _handle_loss(self, market: MarketSnapshot) -> StrategyResult:
-        loss = compute_pnl_usd(
-            entry_price=self._pending_entry_price,
-            amount_usd=self._pending_bet_amount,
-            won=False,
-        )
-        self._cumulative_profit += loss
         self._doublings_so_far += 1
 
         if self._doublings_so_far > self.settings.max_doublings:
@@ -285,8 +279,7 @@ class CandleStreakStrategy(BaseStrategy):
             return StrategyResult(reason="No streak detected", order=None)
 
         direction = Outcome.DOWN if streak_outcome == Outcome.UP else Outcome.UP
-        base = self.settings.start_trade_amount_usd + self._cumulative_profit
-        amount = base * self.settings.bet_percent
+        amount = self._bank.current_balance() * self.settings.bet_percent
 
         return self._place_bet(
             market,
@@ -337,7 +330,6 @@ class CandleStreakStrategy(BaseStrategy):
     def _persist(self) -> None:
         save_candle_streak_state(
             CandleStreakState(
-                cumulative_profit=self._cumulative_profit,
                 pending_direction=self._pending_direction,
                 pending_bet_amount=self._pending_bet_amount,
                 pending_entry_price=self._pending_entry_price,

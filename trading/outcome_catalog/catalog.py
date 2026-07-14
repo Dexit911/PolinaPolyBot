@@ -185,6 +185,41 @@ class OutcomeCatalog:
         self._pending_anchor_price = price
         return tuple(resolved)
 
+    def pending_gap_start_ts_values(self) -> tuple[int, ...]:
+        """start_ts of every entry still Outcome.NONE -- a missed RTDS
+        anchor capture (see record_anchor_price()'s gap-filling above),
+        never "not resolved yet" (an entry is only ever appended once
+        both boundaries around it are already known). The only caller is
+        trading/outcome_catalog/gap_repair.py, which polls each of these
+        against Gamma the same way trading/pending_resolution.py retries
+        an unresolved ledger record -- oldest first, same order they were
+        appended in.
+        """
+        return tuple(
+            start_ts for start_ts, outcome, _source in self._entries
+            if outcome is Outcome.NONE
+        )
+
+    def repair_gap(self, *, start_ts: int, outcome: Outcome) -> bool:
+        """Patch one earlier Outcome.NONE entry with the real answer, once
+        trading/outcome_catalog/gap_repair.py has confirmed it via Gamma.
+        Re-tags the entry OutcomeSource.GAMMA -- that's genuinely where
+        the corrected answer came from, even though the slot was RTDS's
+        to fill originally.
+
+        Returns False (no-op) if start_ts isn't a currently-NONE entry --
+        already repaired or never a gap -- so a caller that raced another
+        repair for the same start_ts doesn't need to check first.
+        """
+        for index, (entry_start_ts, entry_outcome, _source) in enumerate(self._entries):
+            if entry_start_ts != start_ts:
+                continue
+            if entry_outcome is not Outcome.NONE:
+                return False
+            self._entries[index] = (start_ts, outcome, OutcomeSource.GAMMA)
+            return True
+        return False
+
     def recent(self, limit: int, *, most_recent_start_ts: int) -> tuple[Outcome, ...]:
         """The last `limit` outcomes -- but only if the newest one
         resolved is actually most_recent_start_ts (the window immediately

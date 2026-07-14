@@ -19,16 +19,15 @@ from trading.schedule import BlackoutWindow, ScheduleConfig, Weekday
 
 BOT_INSTANCES: tuple[BotInstance, ...] = (
     BotInstance(
-        bot_id="hype-5m",
+        bot_id="main",
         enabled=True,
-        market_key="hype-5m",
+        market_key="btc-5m",
         strategy_key="candle_streak",
         max_consecutive_losses=None,
         strategy_settings=CandleStreakSettings(
-            streak_length=3,
-            start_trade_amount_usd=Decimal("100"),
-            bet_percent=Decimal("0.05"),
-            max_doublings=4,
+            streak_length=5,
+            bet_percent=Decimal("0.02"),
+            max_doublings=5,
             buy_slippage=Decimal("0.10"),
         ),
         schedule=ScheduleConfig(
@@ -45,16 +44,15 @@ BOT_INSTANCES: tuple[BotInstance, ...] = (
         ),
     ),
     BotInstance(
-        bot_id="main",
+        bot_id="hype-5m",
         enabled=True,
-        market_key="btc-5m",
+        market_key="hype-5m",
         strategy_key="candle_streak",
         max_consecutive_losses=None,
         strategy_settings=CandleStreakSettings(
-            streak_length=3,
-            start_trade_amount_usd=Decimal("100"),
-            bet_percent=Decimal("0.05"),
-            max_doublings=4,
+            streak_length=5,
+            bet_percent=Decimal("0.02"),
+            max_doublings=5,
             buy_slippage=Decimal("0.10"),
         ),
         schedule=ScheduleConfig(
@@ -77,10 +75,9 @@ BOT_INSTANCES: tuple[BotInstance, ...] = (
         strategy_key="candle_streak",
         max_consecutive_losses=None,
         strategy_settings=CandleStreakSettings(
-            streak_length=3,
-            start_trade_amount_usd=Decimal("100"),
-            bet_percent=Decimal("0.05"),
-            max_doublings=4,
+            streak_length=5,
+            bet_percent=Decimal("0.02"),
+            max_doublings=5,
             buy_slippage=Decimal("0.10"),
         ),
         schedule=ScheduleConfig(
@@ -103,10 +100,34 @@ BOT_INSTANCES: tuple[BotInstance, ...] = (
         strategy_key="candle_streak",
         max_consecutive_losses=None,
         strategy_settings=CandleStreakSettings(
-            streak_length=3,
-            start_trade_amount_usd=Decimal("100"),
-            bet_percent=Decimal("0.05"),
-            max_doublings=4,
+            streak_length=5,
+            bet_percent=Decimal("0.02"),
+            max_doublings=5,
+            buy_slippage=Decimal("0.10"),
+        ),
+        schedule=ScheduleConfig(
+            enabled=False,
+            blackout_windows=(
+                BlackoutWindow(
+                    label="weekend",
+                    start_day=Weekday.FRIDAY,
+                    start_time=time(21, 0),
+                    end_day=Weekday.MONDAY,
+                    end_time=time(6, 0),
+                ),
+            ),
+        ),
+    ),
+    BotInstance(
+        bot_id="doge-5m",
+        enabled=True,
+        market_key="doge-5m",
+        strategy_key="candle_streak",
+        max_consecutive_losses=None,
+        strategy_settings=CandleStreakSettings(
+            streak_length=5,
+            bet_percent=Decimal("0.02"),
+            max_doublings=5,
             buy_slippage=Decimal("0.10"),
         ),
         schedule=ScheduleConfig(
