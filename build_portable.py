@@ -59,9 +59,13 @@ _SITE_PACKAGES_EXCLUDE_PREFIXES = (
 )
 
 # This repo's own dev/build files -- not part of the shipped app.
+# data_analysis is the standalone offline Telonex dataset pipeline (see
+# CLAUDE.md: "not part of the live trading path") -- its telonex_data/
+# raw dataset alone is ~1.2GB, which was silently bloating every portable
+# build to ~1GB before this was added.
 _APP_EXCLUDE = shutil.ignore_patterns(
     ".venv", ".git", ".gitignore", ".env", "tests", "logs",
-    "packaging", "build_pyinstaller", "dist",
+    "packaging", "build_pyinstaller", "dist", "data_analysis",
     "build_portable.py", "trade_history_debug.txt",
     "PolinaPolyBot_portable.zip", "PolinaPolyBot_portable",
     "__pycache__", "*.pyc", ".pytest_cache",
