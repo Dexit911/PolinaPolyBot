@@ -54,7 +54,7 @@ GUI readiness:
                                  pending_resolution.py)
         strategy_state       -- reason (a strategy's own on_session_resolved()
                                  note about its cross-session state, if any)
-        slot_claimed          -- (see trading/funds.py::TradingSlotArbiter) --
+        slot_claimed          -- (see trading/funds::TradingSlotArbiter) --
                                  this bot just won the shared trading slot;
                                  only logged for a genuinely new grant, not a
                                  mid-cycle strategy re-confirming a slot it
@@ -108,12 +108,12 @@ Fourth logger tree, outcomes (parent name OUTCOME_LOGGER_NAME,
                              looks like instead of a silent hang
         catalog_backfilled -- market_key, count -- logged once, when the
                              startup Gamma backfill itself finishes (see
-                             bot/loop.py) -- the backfill's own equivalent
+                             bot/runner.py) -- the backfill's own equivalent
                              of catalog_snapshot below, not a duplicate of
                              it
         catalog_snapshot -- market_slug, count -- the full list the
                              catalog is handing a session at its start
-                             (see bot/session.py::run_market_session)
+                             (see bot/session/run.py::run_market_session)
 """
 
 import logging

@@ -1,4 +1,4 @@
-"""Tests for trading/funds.py: TradingSlotArbiter and BalanceService.
+"""Tests for trading/funds: TradingSlotArbiter and BalanceService.
 
 Same async_test-over-asyncio.run pattern as tests/test_outcome_backfill.py
 -- no network, no real waiting; arbitration_seconds is set tiny so tests

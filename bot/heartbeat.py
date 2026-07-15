@@ -52,9 +52,10 @@ def strategy_requires_boundary_prep(strategy: object) -> bool:
     """Whether any tool this strategy declared (see strategy_live_feeds())
     needs a real anchor price at a window's own exact start -- see
     market/live_feeds.py::FEEDS_REQUIRING_BOUNDARY_PREP. Decides, in bot/
-    loop.py, whether a session must wait for the next clean boundary
-    (bot/session.py::initialize_market_state()'s require_boundary_prep)
-    instead of dropping into whatever's currently active, independent of
+    runner.py, whether a session must wait for the next clean boundary
+    (bot/session/prepare.py::initialize_market_state()'s
+    require_boundary_prep) instead of dropping into whatever's currently
+    active, independent of
     TimeframeConfig.allow_join_active_session's own separate constraint.
     """
     return bool(strategy_live_feeds(strategy) & FEEDS_REQUIRING_BOUNDARY_PREP)

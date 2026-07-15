@@ -9,7 +9,7 @@ Easy idea:
     - market/gamma.py for slug/token discovery
     - market/price_to_beat.py for the anchor price
     - market/rtds.py for websocket price helpers
-    - bot/session.py for creating LiveMarketState once per slug
+    - bot/session/prepare.py for creating LiveMarketState once per slug
 
 Why keep this file:
     It is still useful for one-shot debug snapshots and old imports while the

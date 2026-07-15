@@ -70,8 +70,8 @@ def api_iso_from_seconds(timestamp: int) -> str:
 
 def et_iso_from_seconds(timestamp: float) -> str:
     """Turn a Unix timestamp into a human-readable US Eastern time string,
-    for log lines a person reads directly (e.g. bot/session.py's
-    outcome_resolved event) -- not used for anything machine-parsed, which
+    for log lines a person reads directly (e.g. bot/session/prepare.py's
+    outcome_computed event) -- not used for anything machine-parsed, which
     is why this doesn't bother disambiguating EST/EDT, just a fixed "ET"
     suffix.
     """

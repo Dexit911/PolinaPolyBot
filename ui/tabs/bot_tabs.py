@@ -29,7 +29,7 @@ from configs.timeframe_config import get_timeframe_config
 from strategies.candle_streak import CandleStreakSettings
 from strategies.polina import PolinaSettings
 from strategies.registry import STRATEGY_CLASSES, STRATEGY_FACTORIES
-from strategies.types import Outcome
+from strategies.types import BetSizingMode, Outcome
 from trading.instances import validate_instances
 from trading.outcome_catalog.ui_snapshot import load_outcome_catalog_snapshot, snapshot_path_for_bot
 from trading.schedule import BlackoutWindow, ScheduleConfig
@@ -37,7 +37,15 @@ from ui import instances_store
 from ui.i18n import t
 from ui.log_hub import LogHub, extract_bot_id
 from ui.log_translate import translate_log_line
-from ui.tabs._widgets import StatusLabel, decimal_to_entry_text, labeled_entry, parse_decimal, parse_int, parse_optional_int
+from ui.tabs._widgets import (
+    StatusLabel,
+    decimal_to_entry_text,
+    labeled_entry,
+    parse_decimal,
+    parse_int,
+    parse_optional_decimal,
+    parse_optional_int,
+)
 from ui.tabs.schedule_tab import BlackoutWindowDialog, _window_end_text, _window_start_text, _window_type
 
 _SETTINGS_BY_STRATEGY_KEY = {
@@ -59,6 +67,7 @@ _CANDLE_STREAK_FIELDS = (
     ("bet_percent", "Bet percent (0-1)", False),
     ("max_doublings", "Max doublings", True),
     ("buy_slippage", "Buy slippage", False),
+    ("doubling_multiplier", "Doubling multiplier", False),
 )
 
 
@@ -75,6 +84,12 @@ class BotSettingsTab(ttk.Frame):
         super().__init__(parent, padding=12)
         self._bot_id: str | None = None
         self._entries: dict[str, ttk.Entry] = {}
+        # CandleStreak-only widgets, absent from the generic _entries dict
+        # since a mode picker isn't a plain decimal/int text field -- built
+        # (and destroyed) alongside the rest in _rebuild_fields_frame(),
+        # None whenever the selected strategy isn't candle_streak.
+        self._bet_sizing_mode: ttk.Combobox | None = None
+        self._fixed_bet_amount: ttk.Entry | None = None
         self._build()
 
     def set_bot_id(self, bot_id: str) -> None:
@@ -132,8 +147,31 @@ class BotSettingsTab(ttk.Frame):
         for child in self._fields_frame.winfo_children():
             child.destroy()
         self._entries.clear()
-        for row, (name, label, _is_int) in enumerate(_fields_for(self._strategy.get())):
+        self._bet_sizing_mode = None
+        self._fixed_bet_amount = None
+
+        strategy_key = self._strategy.get()
+        fields = _fields_for(strategy_key)
+        for row, (name, label, _is_int) in enumerate(fields):
             self._entries[name] = labeled_entry(self._fields_frame, row, t(label))
+
+        if strategy_key == "candle_streak":
+            next_row = len(fields)
+            ttk.Label(self._fields_frame, text=t("Bet sizing mode")).grid(
+                row=next_row, column=0, sticky="w", padx=6, pady=3
+            )
+            self._bet_sizing_mode = ttk.Combobox(
+                self._fields_frame,
+                values=[mode.value for mode in BetSizingMode],
+                width=21,
+                state="readonly",
+            )
+            self._bet_sizing_mode.grid(row=next_row, column=1, sticky="w", padx=6, pady=3)
+            self._fixed_bet_amount = labeled_entry(
+                self._fields_frame,
+                next_row + 1,
+                t("Fixed bet amount (USD, if mode=fixed)"),
+            )
 
     def _on_strategy_changed(self) -> None:
         """Changing the picker (without Save) swaps the fields frame to
@@ -147,7 +185,16 @@ class BotSettingsTab(ttk.Frame):
             text = str(value) if is_int else decimal_to_entry_text(value)
             self._entries[name].delete(0, "end")
             self._entries[name].insert(0, text)
+        if isinstance(settings, CandleStreakSettings):
+            self._set_candle_streak_sizing_widgets(settings)
         self._refresh_timeframe_info()
+
+    def _set_candle_streak_sizing_widgets(self, settings: CandleStreakSettings) -> None:
+        assert self._bet_sizing_mode is not None
+        assert self._fixed_bet_amount is not None
+        self._bet_sizing_mode.set(settings.bet_sizing_mode.value)
+        self._fixed_bet_amount.delete(0, "end")
+        self._fixed_bet_amount.insert(0, decimal_to_entry_text(settings.fixed_bet_amount))
 
     def _refresh_timeframe_info(self) -> None:
         """Read-only summary of what this bot's current Market/Strategy
@@ -209,6 +256,8 @@ class BotSettingsTab(ttk.Frame):
             text = str(value) if is_int else decimal_to_entry_text(value)
             self._entries[name].delete(0, "end")
             self._entries[name].insert(0, text)
+        if isinstance(instance.strategy_settings, CandleStreakSettings):
+            self._set_candle_streak_sizing_widgets(instance.strategy_settings)
         self._status.clear()
 
     def _on_save(self) -> None:
@@ -229,6 +278,13 @@ class BotSettingsTab(ttk.Frame):
                     parse_int(entry.get(), t(label))
                     if is_int
                     else parse_decimal(entry.get(), t(label))
+                )
+            if strategy_key == "candle_streak":
+                assert self._bet_sizing_mode is not None
+                assert self._fixed_bet_amount is not None
+                kwargs["bet_sizing_mode"] = BetSizingMode(self._bet_sizing_mode.get())
+                kwargs["fixed_bet_amount"] = parse_optional_decimal(
+                    self._fixed_bet_amount.get(), t("Fixed bet amount")
                 )
             settings = (
                 PolinaSettings(**kwargs)

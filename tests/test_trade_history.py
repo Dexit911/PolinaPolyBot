@@ -9,8 +9,12 @@ and CandleStreak sessions alike.
 """
 
 from decimal import Decimal
+from pathlib import Path
+
+import pytest
 
 from strategies.types import Outcome
+from trading import trade_history as trade_history_module
 from trading.trade_history import (
     SessionRecord,
     TradeHistory,
@@ -193,3 +197,56 @@ def test_pending_records_returns_only_unresolved():
     resolved = _record(resolved_outcome=Outcome.UP, won=True, pnl_usd=Decimal("1"))
     history = TradeHistory(records=[pending, resolved])
     assert pending_records(history) == [pending]
+
+
+def test_update_resolved_outcome_retries_through_transient_permission_error(
+    tmp_path, monkeypatch
+):
+    """Regression for a real crash: on Windows, antivirus/cloud-sync can
+    briefly hold the just-written .tmp file, so os.replace() raises
+    PermissionError even though nothing in this process holds a lock.
+    Before this fix that one-off error bubbled up and bot/supervisor.py
+    killed the bot for good; it should now be absorbed by a short retry.
+    """
+    monkeypatch.setattr(trade_history_module.time, "sleep", lambda _seconds: None)
+
+    real_replace = Path.replace
+    calls = {"count": 0}
+
+    def flaky_replace(self, target):
+        calls["count"] += 1
+        if calls["count"] < 3:
+            raise PermissionError(5, "Access is denied")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", flaky_replace)
+
+    path = tmp_path / "trade_history.jsonl"
+    record = _record(outcome_held=Outcome.UP, resolved_outcome=None, record_id="rec-a")
+    history = TradeHistory(records=[record])
+
+    update_resolved_outcome(history, record, Outcome.UP, path=path)
+
+    assert calls["count"] == 3
+    (resolved,) = history.records
+    assert resolved.resolved_outcome == Outcome.UP
+    assert path.exists()
+
+
+def test_update_resolved_outcome_gives_up_after_exhausting_retries(tmp_path, monkeypatch):
+    """A persistent (not transient) lock should still surface as a real
+    error instead of retrying forever or silently swallowing it.
+    """
+    monkeypatch.setattr(trade_history_module.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(
+        Path,
+        "replace",
+        lambda self, target: (_ for _ in ()).throw(PermissionError(5, "Access is denied")),
+    )
+
+    path = tmp_path / "trade_history.jsonl"
+    record = _record(outcome_held=Outcome.UP, resolved_outcome=None, record_id="rec-a")
+    history = TradeHistory(records=[record])
+
+    with pytest.raises(PermissionError):
+        update_resolved_outcome(history, record, Outcome.UP, path=path)

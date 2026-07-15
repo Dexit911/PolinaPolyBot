@@ -1,6 +1,6 @@
 """Root Tk application: slot-status bar + roster + tabs.
 
-Nothing here imports bot.loop/bot.session for running the bot -- only
+Nothing here imports bot.runner/bot.session for running the bot -- only
 ui.bot_process, which always shells out to main.py. See ui/bot_process.py
 for why.
 
@@ -66,7 +66,7 @@ class App:
 
         # Always-visible strip above the Roster/Notebook, independent of
         # whichever tab is selected -- "who holds the shared trading slot
-        # right now" (see trading/funds.py::TradingSlotArbiter) is process-
+        # right now" (see trading/funds::TradingSlotArbiter) is process-
         # wide state, not any one bot's own. Derived purely from the log
         # stream by ui/log_hub.py, since the arbiter itself lives inside
         # the bot subprocess and never crosses that boundary.

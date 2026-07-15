@@ -83,7 +83,7 @@ class LiveMarketState:
     down_price_timestamp_ms: Optional[int] = None
 
     # See MarketSnapshot.market_history above -- set once when this state
-    # is built (bot/session.py::run_market_session), not updated by any
+    # is built (bot/session/run.py::run_market_session), not updated by any
     # listener.
     market_history: tuple[Outcome, ...] = field(default_factory=tuple)
 

@@ -2,11 +2,11 @@
 OutcomeCatalog.record_anchor_price()) left by a missed RTDS anchor
 capture -- e.g. a slow Gamma/CLOB lookup for the *current* window
 eating the whole prep window budgeted for the *next* one's RTDS
-capture (see bot/session.py::initialize_market_state and market/
+capture (see bot/session/prepare.py::initialize_market_state and market/
 price_to_beat.py::get_price_to_beat_from_rtds's remaining-time guard).
 
 Same shape as trading/pending_resolution.py, deliberately: called once
-per bot/loop.py iteration, no network calls at all if the catalog has
+per bot/runner.py iteration, no network calls at all if the catalog has
 no gaps. Every gap here is for a window that's already closed by
 construction -- record_anchor_price() only ever marks a *past* window
 NONE, once a later anchor has arrived -- so, same as trading/pending_

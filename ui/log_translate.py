@@ -119,7 +119,7 @@ _WHOLE_MESSAGE_RULES: list[tuple[re.Pattern[str], str]] = [
         r"Статистика: \g<slug> подтверждён Gamma как \g<outcome>",
     ),
     # trading/outcome_catalog/ -- the fast, self-computed catalog (bot/
-    # session.py, bot/loop.py, trading/outcome_catalog/backfill.py). The
+    # session/, bot/runner.py, trading/outcome_catalog/backfill.py). The
     # trailing UP[rtds]/DOWN[gamma]/ISO-timestamp lists are left as-is,
     # same "preserve embedded dynamic values" rule as everywhere else.
     (

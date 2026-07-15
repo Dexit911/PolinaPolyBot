@@ -2,14 +2,14 @@
 
 Different scope from trading/session_rules.py: session_rules gates
 heartbeats *within* one already-running session and resets every window.
-This gates whether bot/loop.py should start another session at all.
+This gates whether bot/runner.py should start another session at all.
 
 Two independent checks, kept as separate functions because they have
 different scope in a multi-bot process (see trading/instances.py) sharing
 one wallet:
     - check_wallet_rules(): reads the real, shared exchange balance
       (TradeExecutor.get_balance_usd()) -- global, checked once for every
-      bot via trading/funds.py::BalanceService's cached balance, since it
+      bot via trading/funds::BalanceService's cached balance, since it
       can't drift out of sync with reality the way a self-computed P&L
       tally could.
     - check_loss_limit(): a secondary signal computed from resolved market
@@ -152,8 +152,9 @@ def update_risk_state_after_session(
     """Update the consecutive-loss streak from how a finished session resolved.
 
     resolved_outcome comes from trading/outcome_resolution.py, called once
-    per session in bot/loop.py -- this is a no-op if no trade was placed
-    this session, or the outcome couldn't be determined.
+    per session in bot/settlement.py::settle_session -- this is a no-op if
+    no trade was placed this session, or the outcome couldn't be
+    determined.
     """
     entry = session_state.entry
     if entry is None:

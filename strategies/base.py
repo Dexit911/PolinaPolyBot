@@ -15,9 +15,9 @@ class BaseStrategy(ABC):
     @property
     def has_open_trade_cycle(self) -> bool:
         """True while this strategy is mid-cycle and must keep holding
-        the shared trading slot (see trading/funds.py::TradingSlotArbiter)
+        the shared trading slot (see trading/funds::TradingSlotArbiter)
         across session boundaries -- e.g. a martingale recovery that isn't
-        done until it wins or gives up. bot/loop.py checks this right
+        done until it wins or gives up. bot/runner.py checks this right
         after a session resolves: if False, the slot is released for the
         next bot in priority order; if True, this bot keeps it into the
         next session.
@@ -36,11 +36,13 @@ class BaseStrategy(ABC):
         """How many resolved past outcomes (market.market_history) this
         strategy needs. 0 by default -- most strategies never read history
         at all. Only meaningful for strategies that declare LiveFeed.
-        MARKET_HISTORY in required_live_feeds; bot/loop.py's startup seed
-        and bot/session.py's per-window refresh both read this instead of
-        assuming a fixed buffer size, so the amount of history kept around
+        MARKET_HISTORY in required_live_feeds; bot/session/run.py's
+        per-window refresh reads this instead of assuming a fixed buffer
+        size, so the amount of history handed to market.market_history
         always matches what the active strategy's own settings actually
-        need.
+        need. The one-time startup seed (trading/outcome_catalog/
+        backfill.py::backfill_outcome_catalog) does not -- it always seeds
+        a fixed count, independent of any one strategy's depth.
         """
         return 0
 
@@ -69,11 +71,11 @@ class BaseStrategy(ABC):
         None, but traded is still True) -- see trading/pending_
         resolution.py, which calls this a second time, once the real result
         finally lands, for exactly that case. outcome is which side this
-        strategy actually held (bot/loop.py's session_state.entry.outcome,
-        or trading/trade_history.py's SessionRecord.outcome_held for a
-        delayed call) -- lets a strategy know which side to keep betting
-        during e.g. a martingale recovery run, without having to separately
-        remember its own last bet.
+        strategy actually held (bot/session/execute_signal.py's
+        session_state.entry.outcome, or trading/trade_history.py's
+        SessionRecord.outcome_held for a delayed call) -- lets a strategy
+        know which side to keep betting during e.g. a martingale recovery
+        run, without having to separately remember its own last bet.
 
         Returns an optional short human-readable note describing what
         changed (e.g. "last bet lost, doubling") -- callers log it via
@@ -83,9 +85,36 @@ class BaseStrategy(ABC):
         worth reporting (the default no-op, or e.g. still awaiting a
         result that's already visible via evaluate()'s own reason).
 
-        Called from bot/loop.py (immediately, possibly with won=None) and
-        from trading/pending_resolution.py (later, once Gamma actually
-        confirms it), generically, for whichever strategy is running -- it
-        never needs to know which strategy that is.
+        Called from bot/settlement.py::settle_session (immediately,
+        possibly with won=None) and from trading/pending_resolution.py
+        (later, once Gamma actually confirms it), generically, for
+        whichever strategy is running -- it never needs to know which
+        strategy that is.
+        """
+        return None
+
+    def on_order_result(self, *, submitted: bool) -> None:
+        """Called once per order evaluate() actually proposed (i.e. only
+        when StrategyResult.order was not None), right after
+        bot/session/execute_signal.py finished trying to act on it.
+        submitted=True only when the executor confirms the order actually
+        went through; False for every other reason it didn't -- a
+        slippage guard blocking it, the shared trading slot being denied,
+        or the executor itself rejecting it (see trading/execution.py::
+        ExecutionResult.success).
+
+        Default no-op -- most strategies (e.g. PolinaStrategy) place at
+        most one trade per session with no cross-session memory of it, so
+        a missed entry this session is simply not retried; there's
+        nothing to distinguish "decided to bet" from "the bet actually
+        happened."
+
+        Only override this if the strategy must not treat "decided to
+        bet" as "the bet happened" -- e.g. CandleStreakStrategy, which
+        would otherwise start reading a future window's outcome as
+        confirming or denying a bet that was never placed. It also uses
+        submitted=False to keep retrying the same decision on the very
+        next heartbeat instead of waiting for the next session, since a
+        missed real-money entry can't just be silently dropped.
         """
         return None

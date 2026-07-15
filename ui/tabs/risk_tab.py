@@ -5,7 +5,7 @@ portfolio_bank_config.py::DEFAULT_PORTFOLIO_BANK_SETTINGS.
 Three separate settings objects on one tab, on purpose -- RiskSettings
 (the wallet-balance circuit breaker), TradingSettings (per-trade/per-
 session caps), and PortfolioBankSettings (the shared bankroll bet sizing
-draws from, trading/funds.py::PortfolioBank) are different concerns with
+draws from, trading/funds::PortfolioBank) are different concerns with
 different backend homes; grouping them here is just a UI convenience, not
 a merge of the types. Save writes all three files; each has its own
 independent Save-writer call.

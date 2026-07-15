@@ -16,6 +16,7 @@ state -- the same reason bot/logging_setup.py's trade log is a plain file.
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
@@ -23,6 +24,11 @@ from pathlib import Path
 from strategies.types import Outcome
 
 DEFAULT_TRADE_HISTORY_PATH = Path("logs") / "trade_history.jsonl"
+
+# How many times to retry the final rename in _rewrite_ledger() below on a
+# transient PermissionError before giving up.
+_REPLACE_RETRY_ATTEMPTS = 5
+_REPLACE_RETRY_DELAY_SECONDS = 0.2
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,13 +243,30 @@ def _rewrite_ledger(records: list[SessionRecord], path: Path) -> None:
     replace sequence (same one ui/config_writer.py::write_config_file
     uses). Only ever called from a once-per-loop-iteration path, never a
     hot one.
+
+    The final replace() is retried a few times on PermissionError -- on
+    Windows, antivirus or cloud-sync (e.g. OneDrive, which silently syncs
+    the Desktop folder by default) can briefly hold the just-closed tmp
+    file for scanning/upload, surfacing as WinError 5 even though nothing
+    in this process is holding it. That one-off OS hiccup used to bubble
+    all the way up to bot/supervisor.py's bare except Exception and
+    permanently kill the bot for the rest of the process's life; a short
+    retry absorbs it instead.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_suffix(path.suffix + ".tmp")
     with tmp_path.open("w", encoding="utf-8") as handle:
         for record in records:
             handle.write(json.dumps(record.to_json_dict()) + "\n")
-    tmp_path.replace(path)
+
+    for attempt in range(_REPLACE_RETRY_ATTEMPTS):
+        try:
+            tmp_path.replace(path)
+            return
+        except PermissionError:
+            if attempt == _REPLACE_RETRY_ATTEMPTS - 1:
+                raise
+            time.sleep(_REPLACE_RETRY_DELAY_SECONDS)
 
 
 def pending_records(history: TradeHistory) -> list[SessionRecord]:

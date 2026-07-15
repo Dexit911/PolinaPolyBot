@@ -31,14 +31,16 @@ class PolinaSettings:
     # the order actually reaching the exchange, before the trade is skipped
     # entirely. A rise never blocks the trade, no matter how large -- this
     # only guards against buying into a fading signal, not against paying
-    # more. Checked in bot/session.py::_execute_trade_signal, since the
-    # exchange's own order price can only express a ceiling, never a floor.
+    # more. Checked in bot/session/execute_signal.py::execute_trade_signal,
+    # since the exchange's own order price can only express a ceiling,
+    # never a floor.
     buy_slippage: Decimal
 
     # Same idea, but on price_difference (current price vs price_to_beat)
     # rather than the ask price -- guards against the underlying signal
     # itself weakening past this amount before the order reaches the
-    # exchange. Also checked in bot/session.py::_execute_trade_signal.
+    # exchange. Also checked in bot/session/execute_signal.py::
+    # execute_trade_signal.
     price_difference_slippage: Decimal
 
     def __post_init__(self) -> None:

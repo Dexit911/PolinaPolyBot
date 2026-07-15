@@ -7,7 +7,7 @@ that have no bot_id at all), and lets you select one to see its own
 Strategy/Risk/Schedule/Logs/Stats -- the "GLOBAL" row (always first,
 unselectable/unremovable) switches back to the shared settings.
 
-Priority for the trading slot (trading/funds.py::TradingSlotArbiter) is
+Priority for the trading slot (trading/funds::TradingSlotArbiter) is
 simply row order here -- top = highest. Add/Remove/Move edit configs/
 instances.py through ui/instances_store.py; nothing here touches the
 running bot process directly (see ui/bot_process.py for why the GUI

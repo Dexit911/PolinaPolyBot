@@ -50,14 +50,15 @@ class LogHub:
     output. Call poll() once per UI tick (see ui/app.py); everything else
     reads through subscribe()/history().
 
-    Also derives live shared-trading-slot state (see trading/funds.py::
+    Also derives live shared-trading-slot state (see trading/funds::
     TradingSlotArbiter) purely from the same text stream: the arbiter
     itself is an in-process object inside the bot subprocess and never
     crosses the process boundary (see ui/bot_process.py), so "who holds
     it right now" and "who's recently been blocked" can only ever be
     inferred from the slot_claimed/slot_released/slot_blocked lines
-    bot/session.py, bot/loop.py, and bot/supervisor.py already log (see
-    bot/logging_setup.py's event schema) -- see slot_status().
+    bot/session/execute_signal.py, bot/runner.py, and bot/supervisor.py
+    already log (see bot/logging_setup.py's event schema) -- see
+    slot_status().
     """
 
     def __init__(self, bot_process: BotProcess) -> None:

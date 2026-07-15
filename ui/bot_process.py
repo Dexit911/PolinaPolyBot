@@ -5,7 +5,7 @@ configs/*.py on disk. If the bot ran in this same process, Python's
 sys.modules cache means it could still see the config values from before
 the last save. A fresh `python main.py ...` subprocess always does fresh
 imports, so it always sees exactly what's on disk right now -- and this
-process never has to import bot.loop/bot.session at all.
+process never has to import bot.runner/bot.session at all.
 """
 
 from __future__ import annotations

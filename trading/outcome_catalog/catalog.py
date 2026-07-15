@@ -146,8 +146,8 @@ class OutcomeCatalog:
         the only method that ever produces that tag.
 
         Returns every (start_ts, outcome, source) tuple newly added this
-        call, oldest first, so the caller (bot/session.py) can log each
-        one -- this class stays plain data, no logging of its own, same
+        call, oldest first, so the caller (bot/session/prepare.py) can log
+        each one -- this class stays plain data, no logging of its own, same
         as everywhere else in this codebase.
         """
         if (
@@ -256,7 +256,7 @@ class OutcomeCatalog:
         self, *, most_recent_start_ts: int
     ) -> tuple[tuple[int, Outcome, OutcomeSource], ...]:
         """Everything currently held, same staleness check as recent() --
-        for observability (see bot/session.py's catalog_snapshot log),
+        for observability (see bot/session/run.py's catalog_snapshot log),
         deliberately not bounded by any one strategy's own required_
         history_depth. Keeps the source tag, unlike recent_with_start_ts(),
         so the log can show which entries are a startup Gamma backfill

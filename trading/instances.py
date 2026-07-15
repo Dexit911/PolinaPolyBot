@@ -3,7 +3,7 @@
 Easy idea:
     One process now runs N bot instances (see bot/supervisor.py), each
     trading its own market on its own strategy/settings, sharing one
-    wallet via trading/funds.py. This module defines the shape of one
+    wallet via trading/funds. This module defines the shape of one
     entry (BotInstance) and the rules a manifest of them must satisfy.
 
 Round-1 restriction, deliberately: validate_instances() rejects two bots
@@ -12,7 +12,7 @@ shared per-market OutcomeCatalog/boundary-prep registry that doesn't
 exist yet (see CLAUDE.md's LiveFeed section) -- lifting this is future
 work, not a limitation baked into BotInstance itself.
 
-Priority for trading/funds.py::TradingSlotArbiter is simply a bot's
+Priority for trading/funds::TradingSlotArbiter is simply a bot's
 position in the manifest sequence (index 0 = highest) -- there is no
 separate priority field to keep in sync with list order.
 
@@ -48,7 +48,7 @@ class BotInstance:
 
     max_consecutive_losses is this bot's own circuit breaker (trading/
     risk_rules.py::check_loss_limit) -- the wallet floor/ceiling that
-    used to sit alongside it is now global (see trading/funds.py::
+    used to sit alongside it is now global (see trading/funds::
     BalanceService), shared by every bot in the manifest.
     """
 

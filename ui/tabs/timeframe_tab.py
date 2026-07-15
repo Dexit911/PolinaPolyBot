@@ -94,7 +94,7 @@ class TimeframeDialog(tk.Toplevel):
         self._existing_keys = existing_keys
         self._locked_key = initial.key if initial is not None else None
         # No longer an editable choice here -- see market/live_feeds.py::
-        # FEEDS_REQUIRING_BOUNDARY_PREP and bot/session.py::
+        # FEEDS_REQUIRING_BOUNDARY_PREP and bot/session/prepare.py::
         # initialize_market_state()'s require_boundary_prep: whether a
         # session waits for a clean boundary is now also decided by the
         # active strategy's own declared feeds, not just this per-

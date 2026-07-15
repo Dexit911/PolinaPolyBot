@@ -13,4 +13,5 @@ DEFAULT_CANDLE_STREAK_SETTINGS = CandleStreakSettings(
     bet_percent=Decimal("0.05"),
     max_doublings=4,
     buy_slippage=Decimal("0.10"),
+    doubling_multiplier=Decimal("2"),
 )

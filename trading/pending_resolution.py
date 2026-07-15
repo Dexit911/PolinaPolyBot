@@ -1,9 +1,9 @@
 """Retry resolution for sessions the bot already recorded but couldn't
 confirm a real outcome for yet -- Gamma hadn't settled the market at the
-moment bot/loop.py checked (see trading/outcome_resolution.py for why
-there's no guessing fallback instead).
+moment bot/settlement.py checked (see trading/outcome_resolution.py for
+why there's no guessing fallback instead).
 
-Called once per bot/loop.py iteration, so a temporary Gamma lag becomes a
+Called once per bot/runner.py iteration, so a temporary Gamma lag becomes a
 short delay before that session's real outcome lands in trading/trade_
 history.py's ledger, correctly, in place -- never a wrong guess and never
 a permanently-pending row in the Stats tab.
@@ -11,13 +11,13 @@ a permanently-pending row in the Stats tab.
 The persisted ledger isn't the only thing waiting on a late resolution,
 though: the running strategy's own on_session_resolved() hook (e.g. a
 martingale sizer's bookkeeping about its own bet) needs the same answer,
-and so does the shared trading/funds.py::PortfolioBank -- this is one of
-the two places (the other is bot/loop.py's own immediate-resolution path)
-where a trade's realized P&L becomes official and gets recorded into it.
-strategy/market_key/bank are all optional so a caller that doesn't have a
-live bot context yet can still fix up the ledger alone; pass all three, as
-bot/loop.py does, to keep the strategy's own state and the shared bank
-caught up too.
+and so does the shared trading/funds::PortfolioBank -- this is one of
+the two places (the other is bot/settlement.py's own immediate-resolution
+path) where a trade's realized P&L becomes official and gets recorded
+into it. strategy/market_key/bank are all optional so a caller that
+doesn't have a live bot context yet can still fix up the ledger alone;
+pass all three, as bot/runner.py does, to keep the strategy's own state
+and the shared bank caught up too.
 
 With multiple bots sharing one ledger (see trading/instances.py), a
 pending record only gets retried by the bot it actually belongs to:
@@ -30,8 +30,8 @@ up the ledger alone.
 
 Unrelated to trading/outcome_catalog/: that package is fed independently
 -- a one-time Gamma backfill at startup plus this same process's own
-ongoing anchor-price captures (see bot/session.py::initialize_market_state)
--- never touched here.
+ongoing anchor-price captures (see bot/session/prepare.py::
+initialize_market_state) -- never touched here.
 """
 
 from __future__ import annotations

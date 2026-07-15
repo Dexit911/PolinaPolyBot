@@ -58,12 +58,33 @@ class _FakeConfig:
         self.window_seconds = 300
 
 
-def _patch_supervisor_deps(monkeypatch, run_bot_loop_fake) -> None:
+class _FakeHub:
+    """Stands in for market/rtds_hub.py::RTDSHub -- no real websocket
+    connections, just records what it was asked to subscribe to, so
+    these tests never hit the real network (see module docstring).
+    """
+
+    def __init__(self, **kwargs) -> None:
+        self.subscribed_configs: list[object] = []
+        self.stopped = False
+
+    async def subscribe(self, config):
+        self.subscribed_configs.append(config)
+        return object()
+
+    async def stop(self) -> None:
+        self.stopped = True
+
+
+def _patch_supervisor_deps(monkeypatch, run_bot_loop_fake) -> _FakeHub:
+    hub = _FakeHub()
     monkeypatch.setattr(supervisor_module, "run_bot_loop", run_bot_loop_fake)
     monkeypatch.setattr(supervisor_module, "build_strategy", lambda *a, **k: object())
     monkeypatch.setattr(supervisor_module, "get_market_config", lambda key: _FakeConfig(key))
     monkeypatch.setattr(supervisor_module, "OutcomeCatalog", lambda **kwargs: object())
     monkeypatch.setattr(supervisor_module, "snapshot_path_for_bot", lambda bot_id: None)
+    monkeypatch.setattr(supervisor_module, "RTDSHub", lambda **kwargs: hub)
+    return hub
 
 
 @async_test
@@ -190,3 +211,54 @@ async def test_cancelling_run_all_bots_cancels_every_task(monkeypatch):
         pass
 
     assert set(cancelled) == {"a", "b"}
+
+
+@async_test
+async def test_prewarms_rtds_connections_for_every_configured_market(monkeypatch):
+    """RTDSHub must be asked to subscribe to every market in configs/
+    market_config.py::MARKET_CONFIGS up front -- not just the markets the
+    roster's own `instances` happen to trade -- so every symbol's price
+    data is flowing before any bot's session actually needs it.
+    """
+    from configs.market_config import MARKET_CONFIGS
+
+    async def fake_run_bot_loop(*, bot_id, arbiter, **kwargs):
+        return
+
+    hub = _patch_supervisor_deps(monkeypatch, fake_run_bot_loop)
+
+    instances = [_instance("a", "btc-5m")]
+
+    await run_all_bots(
+        instances,
+        executor=_FakeExecutor(),
+        trade_history=object(),
+        risk_settings=RiskSettings(enabled=False),
+        portfolio_bank_settings=_TEST_BANK_SETTINGS,
+        listener_config=object(),
+        evaluate_every_seconds=4.0,
+        arbitration_seconds=0.01,
+    )
+
+    assert len(hub.subscribed_configs) == len(MARKET_CONFIGS)
+    assert {config.key for config in hub.subscribed_configs} == set(MARKET_CONFIGS)
+
+
+@async_test
+async def test_prewarm_is_skipped_when_no_instances_are_enabled(monkeypatch):
+    async def fake_run_bot_loop(*, bot_id, arbiter, **kwargs):  # pragma: no cover
+        raise AssertionError("should never be called")
+
+    hub = _patch_supervisor_deps(monkeypatch, fake_run_bot_loop)
+
+    await run_all_bots(
+        [],
+        executor=_FakeExecutor(),
+        trade_history=object(),
+        risk_settings=RiskSettings(enabled=False),
+        portfolio_bank_settings=_TEST_BANK_SETTINGS,
+        listener_config=object(),
+        evaluate_every_seconds=4.0,
+    )
+
+    assert hub.subscribed_configs == []

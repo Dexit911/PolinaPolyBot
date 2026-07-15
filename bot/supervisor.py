@@ -2,13 +2,19 @@
 process, on one event loop, sharing one wallet.
 
 Easy idea:
-    bot/loop.py::run_bot_loop already takes everything it needs as
+    bot/runner.py::run_bot_loop already takes everything it needs as
     parameters (market, strategy, executor, shared services) -- this
     file's only job is to build one set of those parameters per enabled
     BotInstance and run them all as sibling asyncio tasks, plus own the
-    two things that must be shared across all of them: trading/funds.py's
+    things that must be shared across all of them: trading/funds's
     BalanceService (one wallet balance) and TradingSlotArbiter (one
-    trading slot, priority-ordered by manifest position).
+    trading slot, priority-ordered by manifest position), and market/
+    rtds_hub.py's RTDSHub (one RTDS connection per symbol, deduplicated
+    across every bot -- see market/price_service.py::PriceService, the
+    adapter actually passed down to bot/runner.py). _prewarm_all_markets()
+    opens every configured market's connection up front (see configs/
+    market_config.py::MARKET_CONFIGS), not just the ones `instances`
+    happens to trade right now.
 
     main.py is the only caller -- both its "real manifest" and "CLI
     override / no manifest yet" paths end up here (see trading/
@@ -23,7 +29,7 @@ Failure isolation:
     That bot's task ends, logged loudly, and stays stopped; every other
     bot's task keeps running. If the crashed bot held the shared trading
     slot, it's released here so the roster doesn't deadlock waiting for
-    a bot that will never call bot/loop.py's own release again.
+    a bot that will never call bot/runner.py's own release again.
 """
 
 from __future__ import annotations
@@ -34,9 +40,11 @@ import logging
 from collections.abc import Sequence
 
 from bot.logging_setup import CURRENT_BOT_ID, log_trade_event
-from bot.loop import run_bot_loop
-from configs.market_config import get_market_config
+from bot.runner import run_bot_loop
+from configs.market_config import MARKET_CONFIGS, get_market_config
 from market.listeners import ListenerConfig
+from market.price_service import PriceService
+from market.rtds_hub import RTDSHub
 from strategies.candle_streak_state import state_path_for_bot
 from strategies.registry import build_strategy
 from trading.execution import TradeExecutor
@@ -84,6 +92,9 @@ async def run_all_bots(
         [instance.bot_id for instance in instances], arbitration_seconds=arbitration_seconds
     )
     bank = PortfolioBank(portfolio_bank_settings.starting_balance_usd)
+    hub = RTDSHub(listener_config=listener_config)
+    price_service = PriceService(hub, listener_config=listener_config)
+    await _prewarm_all_markets(hub)
 
     tasks = [
         asyncio.create_task(
@@ -96,6 +107,7 @@ async def run_all_bots(
                 balance_service=balance_service,
                 bank=bank,
                 listener_config=listener_config,
+                price_service=price_service,
                 evaluate_every_seconds=evaluate_every_seconds,
                 retry_seconds=retry_seconds,
             ),
@@ -111,6 +123,30 @@ async def run_all_bots(
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         raise
+    finally:
+        await hub.stop()
+
+
+async def _prewarm_all_markets(hub: RTDSHub) -> None:
+    """Open one shared RTDS connection per distinct rtds_symbol across
+    every configured market (configs/market_config.py::MARKET_CONFIGS) --
+    all 7 underlying symbols (BTC/ETH/SOL/XRP/BNB/DOGE/HYPE), not just the
+    ones this roster's `instances` currently trade. RTDSHub.subscribe()
+    already dedups by rtds_symbol (btc-5m and btc-15m share one
+    connection), so looping every market entry here, rather than a
+    separately-maintained distinct-symbol list, can't drift out of sync
+    with configs/market_config.py.
+
+    Pinned for the life of the process -- these SymbolFeed handles are
+    deliberately never unsubscribed, so every symbol's price data keeps
+    flowing continuously instead of a connection only opening once some
+    bot's session happens to need it, and a bot newly enabled on an
+    already-known symbol sees live data immediately rather than waiting
+    out a fresh connect. hub.stop() (see run_all_bots' finally) tears
+    every connection down at shutdown regardless.
+    """
+    for market_config in MARKET_CONFIGS.values():
+        await hub.subscribe(market_config)
 
 
 async def _run_one_bot(
@@ -123,6 +159,7 @@ async def _run_one_bot(
     balance_service: BalanceService,
     bank: PortfolioBank,
     listener_config: ListenerConfig,
+    price_service: PriceService,
     evaluate_every_seconds: float,
     retry_seconds: float,
 ) -> None:
@@ -154,6 +191,7 @@ async def _run_one_bot(
             strategy=strategy,
             evaluate_every_seconds=evaluate_every_seconds,
             listener_config=listener_config,
+            price_service=price_service,
             executor=executor,
             trade_history=trade_history,
             outcome_catalog=outcome_catalog,

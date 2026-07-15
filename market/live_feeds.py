@@ -11,7 +11,7 @@ class LiveFeed(StrEnum):
     # market/state.py::MarketSnapshot.market_history). Declaring it here
     # anyway, rather than inventing a separate flag, is what lets any
     # strategy that needs recent resolved outcomes say so through the same
-    # mechanism every other data need already goes through -- bot/loop.py
+    # mechanism every other data need already goes through -- bot/runner.py
     # checks this to decide whether to feed trading/outcome_catalog/catalog.py's
     # OutcomeCatalog at all for the active strategy. PolinaStrategy
     # declares this today (see strategies/polina.py).

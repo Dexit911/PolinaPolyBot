@@ -11,6 +11,7 @@ import json
 from datetime import time
 from decimal import Decimal
 
+from strategies.types import BetSizingMode
 from trading.schedule import Weekday
 
 
@@ -23,6 +24,13 @@ def render_literal(value: object) -> str:
     # branch below, or every Weekday value renders as a bare integer.
     if isinstance(value, Weekday):
         return f"Weekday.{value.name}"
+    # BetSizingMode is a StrEnum -- it must be checked before the plain-str
+    # branch below, or every value renders as a bare quoted string instead
+    # of the enum member (still equal by value, but not what a human
+    # hand-reading configs/instances.py would expect from every other
+    # enum here).
+    if isinstance(value, BetSizingMode):
+        return f"BetSizingMode.{value.name}"
     if isinstance(value, Decimal):
         return f'Decimal("{format(value, "f")}")'
     if isinstance(value, int):

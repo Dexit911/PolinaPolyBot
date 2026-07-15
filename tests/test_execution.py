@@ -1,0 +1,246 @@
+"""Tests for trading/execution.py's response-parsing logic.
+
+This is the boundary where a real order either reaches the exchange or
+gets rejected, and where the exchange's response is read back to decide
+whether it actually filled -- get that wrong and either real money goes
+out on a request that should've been blocked, or a real fill is
+misreported as a rejection (which silently defeats
+max_trades_per_session, see LiveExecutor._response_indicates_success's
+own docstring/comments). No network -- ClobClient is faked with plain
+sync methods, matching how asyncio.to_thread calls it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+from decimal import Decimal
+
+from py_clob_client_v2.exceptions import PolyApiException, PolyException
+
+from strategies.result import OrderIntent
+from strategies.types import Outcome, OrderSide, TimeInForce
+from trading.execution import LiveExecutor
+
+
+def async_test(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        return asyncio.run(fn(*args, **kwargs))
+
+    return wrapper
+
+
+def _order(amount_usd: Decimal | str | None = "10") -> OrderIntent:
+    return OrderIntent(
+        outcome=Outcome.UP,
+        side=OrderSide.BUY,
+        token_id="123",
+        amount_usd=Decimal(amount_usd) if amount_usd is not None else None,
+        limit_price=Decimal("0.5"),
+        time_in_force=TimeInForce.FOK,
+    )
+
+
+class _FakeClient:
+    """Stands in for ClobClient. balance_response/order_response can be a
+    value to return, or an Exception instance/class to raise instead --
+    call_log records what was actually invoked so tests can assert a
+    rejected order never reaches create_and_post_market_order.
+    """
+
+    def __init__(self, balance_response=None, order_response=None):
+        self.balance_response = balance_response
+        self.order_response = order_response
+        self.call_log: list[str] = []
+
+    def get_balance_allowance(self, params):
+        self.call_log.append("get_balance_allowance")
+        if isinstance(self.balance_response, Exception):
+            raise self.balance_response
+        return self.balance_response
+
+    def create_and_post_market_order(self, *, order_args, order_type):
+        self.call_log.append("create_and_post_market_order")
+        if isinstance(self.order_response, Exception):
+            raise self.order_response
+        return self.order_response
+
+
+# --------------------------------------------------------- _extract_balance
+
+
+def test_extract_balance_converts_raw_usdc_units_to_dollars():
+    """Confirmed against a live account: a $13 balance is reported as the
+    raw on-chain integer "13000000" (6 decimals), not "13".
+    """
+    assert LiveExecutor._extract_balance({"balance": "13000000"}) == Decimal("13")
+
+
+def test_extract_balance_none_for_non_dict_response():
+    assert LiveExecutor._extract_balance("not a dict") is None
+    assert LiveExecutor._extract_balance(None) is None
+
+
+def test_extract_balance_none_when_balance_key_missing():
+    assert LiveExecutor._extract_balance({"other": "1"}) is None
+
+
+def test_extract_balance_none_when_balance_value_unparseable():
+    assert LiveExecutor._extract_balance({"balance": "not-a-number"}) is None
+
+
+# --------------------------------------------------- _response_indicates_success
+
+
+def test_success_true_when_transaction_hash_present():
+    assert LiveExecutor._response_indicates_success({"transactionsHashes": ["0xabc"]}) is True
+
+
+def test_success_true_on_tx_hash_even_if_error_fields_also_set():
+    """A transaction hash is proof the trade settled on-chain -- it must
+    win over any self-reported error field the API also included.
+    """
+    response = {"transactionsHashes": ["0xabc"], "error": "something", "errorMsg": "something"}
+    assert LiveExecutor._response_indicates_success(response) is True
+
+
+def test_success_false_when_error_present_without_tx_hash():
+    assert LiveExecutor._response_indicates_success({"error": "boom"}) is False
+
+
+def test_success_false_when_errorMsg_has_content_without_tx_hash():
+    assert LiveExecutor._response_indicates_success({"errorMsg": "boom"}) is False
+
+
+def test_success_true_when_errorMsg_present_but_empty():
+    """Polymarket always includes errorMsg, even on success, as "" --
+    empty content must not be misread as a rejection.
+    """
+    assert LiveExecutor._response_indicates_success({"errorMsg": ""}) is True
+
+
+def test_success_defaults_true_when_no_signal_fields_present():
+    assert LiveExecutor._response_indicates_success({}) is True
+
+
+def test_success_false_when_success_field_explicitly_false():
+    assert LiveExecutor._response_indicates_success({"success": False}) is False
+
+
+def test_success_false_for_non_dict_response():
+    assert LiveExecutor._response_indicates_success("not a dict") is False
+    assert LiveExecutor._response_indicates_success(None) is False
+
+
+# --------------------------------------------------------------- execute()
+
+
+@async_test
+async def test_execute_rejects_order_without_amount_usd():
+    client = _FakeClient()
+    executor = LiveExecutor(client, max_live_trade_usd=Decimal("100"))
+
+    result = await executor.execute(_order(amount_usd=None))
+
+    assert not result.success
+    assert client.call_log == []
+
+
+@async_test
+async def test_execute_rejects_order_exceeding_max_live_trade_usd():
+    client = _FakeClient()
+    executor = LiveExecutor(client, max_live_trade_usd=Decimal("5"))
+
+    result = await executor.execute(_order(amount_usd="10"))
+
+    assert not result.success
+    assert "exceeds max_live_trade_usd" in result.reason
+    assert client.call_log == []
+
+
+@async_test
+async def test_execute_rejects_when_balance_check_raises():
+    client = _FakeClient(balance_response=PolyException("network down"))
+    executor = LiveExecutor(client, max_live_trade_usd=Decimal("100"))
+
+    result = await executor.execute(_order(amount_usd="10"))
+
+    assert not result.success
+    assert "Balance check failed" in result.reason
+    assert client.call_log == ["get_balance_allowance"]
+
+
+@async_test
+async def test_execute_rejects_when_balance_insufficient():
+    client = _FakeClient(balance_response={"balance": "5000000"})  # $5
+    executor = LiveExecutor(client, max_live_trade_usd=Decimal("100"))
+
+    result = await executor.execute(_order(amount_usd="10"))
+
+    assert not result.success
+    assert "Insufficient balance" in result.reason
+    assert client.call_log == ["get_balance_allowance"]
+
+
+@async_test
+async def test_execute_places_order_and_reports_success_on_fill():
+    client = _FakeClient(
+        balance_response={"balance": "50000000"},  # $50
+        order_response={"transactionsHashes": ["0xdeadbeef"]},
+    )
+    executor = LiveExecutor(client, max_live_trade_usd=Decimal("100"))
+
+    result = await executor.execute(_order(amount_usd="10"))
+
+    assert result.success
+    assert client.call_log == ["get_balance_allowance", "create_and_post_market_order"]
+
+
+@async_test
+async def test_execute_reports_failure_when_order_response_indicates_rejection():
+    client = _FakeClient(
+        balance_response={"balance": "50000000"},
+        order_response={"error": "order rejected by exchange"},
+    )
+    executor = LiveExecutor(client, max_live_trade_usd=Decimal("100"))
+
+    result = await executor.execute(_order(amount_usd="10"))
+
+    assert not result.success
+
+
+@async_test
+async def test_execute_rejects_when_order_post_raises():
+    client = _FakeClient(
+        balance_response={"balance": "50000000"},
+        order_response=PolyApiException(error_msg="exchange rejected"),
+    )
+    executor = LiveExecutor(client, max_live_trade_usd=Decimal("100"))
+
+    result = await executor.execute(_order(amount_usd="10"))
+
+    assert not result.success
+    assert "Order failed" in result.reason
+
+
+# ------------------------------------------------------------ get_balance_usd
+
+
+@async_test
+async def test_get_balance_usd_returns_dollar_amount():
+    client = _FakeClient(balance_response={"balance": "25000000"})
+    executor = LiveExecutor(client, max_live_trade_usd=Decimal("100"))
+
+    assert await executor.get_balance_usd() == Decimal("25")
+
+
+@async_test
+async def test_get_balance_usd_returns_none_on_api_failure():
+    """A transient API hiccup must read as "can't confirm", never as a
+    zero balance that would trip the wallet stop-floor.
+    """
+    client = _FakeClient(balance_response=PolyException("timeout"))
+    executor = LiveExecutor(client, max_live_trade_usd=Decimal("100"))
+
+    assert await executor.get_balance_usd() is None

@@ -1,7 +1,7 @@
 """Stats tab: win/loss/profit-factor history, read straight from disk.
 
 Reads trading/trade_history.py's JSONL file directly -- it never imports
-bot.loop/bot.session (see ui/bot_process.py for why), and doesn't need to:
+bot.runner/bot.session (see ui/bot_process.py for why), and doesn't need to:
 the bot subprocess is the only writer, this tab is only ever a reader (plus
 the Clear button, which just deletes the file). Reload happens whenever
 this tab gains focus (see App._on_tab_changed in ui/app.py), same pattern

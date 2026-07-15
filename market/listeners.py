@@ -1,22 +1,25 @@
+from __future__ import annotations
+
 import asyncio
 import contextlib
-import json
 import logging
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import aiohttp
-import websockets
 
 from configs.market_config import MarketConfig
-from market.api import REQUEST_TIMEOUT, RTDS_WS, to_decimal
+from market.api import REQUEST_TIMEOUT, to_decimal
 from market.clob import best_ask, get_order_book
 from market.live_feeds import LiveFeed
-from market.rtds import select_price_from_payload, send_rtds_pings
+from market.rtds import run_rtds_connection_loop
 from market.state import LiveMarketState
+
+if TYPE_CHECKING:
+    from market.price_service import PriceService
 
 logger = logging.getLogger(__name__)
 
@@ -47,8 +50,18 @@ class ListenerConfig:
     # forever instead of hitting the reconnect path below. We already send
     # an app-level PING every 5s (see rtds.py::send_rtds_pings), so getting
     # nothing back -- not even a PONG -- for this long means the connection
-    # is dead.
+    # is dead. Used by this module's own one-shot/per-session listener,
+    # which wants to fail fast; market/rtds_hub.py's shared, long-running
+    # connection uses hub_recv_timeout_seconds below instead.
     recv_timeout_seconds: float = 15.0
+    # RTDSHub's connection is shared by every bot subscribed to a symbol --
+    # reconnecting it every time it goes recv_timeout_seconds without a
+    # message would drop every one of those bots' feeds at once, mid-anchor
+    # -capture, over what may just be a quiet tick period rather than an
+    # actually dead socket. Kept deliberately much longer than
+    # recv_timeout_seconds; a genuinely dead connection is still caught,
+    # just not as eagerly.
+    hub_recv_timeout_seconds: float = 60.0
 
     def __post_init__(self) -> None:
         if self.order_book_poll_seconds <= 0:
@@ -62,6 +75,8 @@ class ListenerConfig:
             )
         if self.recv_timeout_seconds <= 0:
             raise ValueError("recv_timeout_seconds must be greater than 0")
+        if self.hub_recv_timeout_seconds <= 0:
+            raise ValueError("hub_recv_timeout_seconds must be greater than 0")
 
 
 @dataclass(slots=True)
@@ -99,110 +114,21 @@ async def run_chainlink_price_listener(
         config: MarketConfig,
         listener_config: ListenerConfig,
 ) -> None:
-    subscription = {
-        "action": "subscribe",
-        "subscriptions": [
-            {
-                "topic": "crypto_prices_chainlink",
-                "type": "*",
-                "filters": json.dumps(
-                    {"symbol": config.rtds_symbol}, separators=(",", ":")
-                ),
-            }
-        ],
-    }
-    reconnect_seconds = listener_config.reconnect_initial_seconds
-    printed_first_price = False
-
-    while not state.is_finished(int(time.time())):
-        try:
-            logger.debug("Connecting Chainlink listener for %s", config.rtds_symbol)
-            async with websockets.connect(
-                    RTDS_WS,
-                    open_timeout=10,
-                    close_timeout=3,
-                    ping_interval=None,
-                    max_size=2_000_000,
-            ) as websocket:
-                logger.debug("Chainlink listener connected for %s", config.rtds_symbol)
-                await websocket.send(json.dumps(subscription))
-                ping_task = asyncio.create_task(send_rtds_pings(websocket))
-                reconnect_seconds = listener_config.reconnect_initial_seconds
-
-                try:
-                    while not state.is_finished(int(time.time())):
-                        raw_message = await asyncio.wait_for(
-                            websocket.recv(),
-                            timeout=listener_config.recv_timeout_seconds,
-                        )
-                        if isinstance(raw_message, bytes):
-                            raw_message = raw_message.decode(
-                                "utf-8",
-                                errors="replace",
-                            )
-
-                        raw_text = str(raw_message).strip()
-                        if not raw_text or raw_text.upper() == "PONG":
-                            continue
-
-                        try:
-                            message = json.loads(raw_text)
-                        except json.JSONDecodeError:
-                            continue
-
-                        messages = message if isinstance(message, list) else [message]
-                        for item in messages:
-                            if not isinstance(item, dict):
-                                continue
-                            if item.get("topic") not in {
-                                "crypto_prices",
-                                "crypto_prices_chainlink",
-                            }:
-                                continue
-
-                            payload = item.get("payload") or {}
-                            if not isinstance(payload, dict):
-                                continue
-                            if (
-                                    str(payload.get("symbol", "")).lower()
-                                    != config.rtds_symbol.lower()
-                            ):
-                                continue
-
-                            selected = select_price_from_payload(payload, _now_ms())
-                            if selected is None:
-                                continue
-
-                            value, source_timestamp_ms = selected
-                            state.update_current_price(
-                                to_decimal(value, "current_price"),
-                                source_timestamp_ms,
-                            )
-                            if not printed_first_price:
-                                logger.info(
-                                    "Chainlink listener received first price "
-                                    "for %s: %s",
-                                    config.rtds_symbol,
-                                    value,
-                                )
-                                printed_first_price = True
-                finally:
-                    ping_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await ping_task
-
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception(
-                "Chainlink listener disconnected; retrying in %.1fs",
-                reconnect_seconds,
-            )
-            await asyncio.sleep(reconnect_seconds)
-            reconnect_seconds = min(
-                reconnect_seconds * 2,
-                listener_config.reconnect_max_seconds,
-            )
+    """One session's own standalone RTDS connection for its continuous
+    current_price feed -- stops once state.is_finished() says the session
+    is over. See market/rtds.py::run_rtds_connection_loop for the shared
+    wire-parsing/reconnect implementation (also used by market/
+    rtds_hub.py's shared-across-bots connection).
+    """
+    await run_rtds_connection_loop(
+        config.rtds_symbol,
+        reconnect_initial_seconds=listener_config.reconnect_initial_seconds,
+        reconnect_max_seconds=listener_config.reconnect_max_seconds,
+        recv_timeout_seconds=listener_config.recv_timeout_seconds,
+        on_tick=state.update_current_price,
+        should_stop=lambda: state.is_finished(int(time.time())),
+        log_label="Chainlink listener",
+    )
 
 
 async def run_order_book_updater(
@@ -267,10 +193,44 @@ async def run_order_book_updater(
             await asyncio.sleep(listener_config.order_book_poll_seconds)
 
 
+async def run_current_price_from_hub(
+        state: LiveMarketState,
+        config: MarketConfig,
+        price_service: "PriceService",
+) -> None:
+    """Continuous current_price feed, sourced from the shared RTDSHub via
+    PriceService instead of this session opening its own RTDS connection
+    (see market/rtds_hub.py's module docstring for why several sessions on
+    the same symbol used to mean several redundant sockets). Ticks are
+    pushed into state the instant the hub's shared connection receives
+    them (SymbolFeed.add_watcher), matching the same immediacy
+    run_chainlink_price_listener gave a session talking to its own
+    connection -- this task itself just blocks until start_market_
+    listeners' caller cancels it via RunningListeners.stop().
+    """
+    feed = await price_service.subscribe_current_price(config)
+    try:
+        initial = feed.latest()
+        if initial is not None:
+            state.update_current_price(*initial)
+
+        def _on_tick(price: Decimal, timestamp_ms: int) -> None:
+            state.update_current_price(price, timestamp_ms)
+
+        feed.add_watcher(_on_tick)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            feed.remove_watcher(_on_tick)
+    finally:
+        await feed.unsubscribe()
+
+
 def start_market_listeners(
         state: LiveMarketState,
         config: MarketConfig,
         required_feeds: Iterable[LiveFeed],
+        price_service: "PriceService",
         listener_config: ListenerConfig | None = None,
 ) -> RunningListeners:
     listener_config = listener_config or ListenerConfig()
@@ -280,8 +240,8 @@ def start_market_listeners(
     if LiveFeed.CURRENT_PRICE in required:
         tasks.append(
             asyncio.create_task(
-                run_chainlink_price_listener(state, config, listener_config),
-                name=f"{config.key} Chainlink price listener",
+                run_current_price_from_hub(state, config, price_service),
+                name=f"{config.key} current-price (hub)",
             )
         )
 

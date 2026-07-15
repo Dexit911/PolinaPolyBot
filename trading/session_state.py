@@ -25,7 +25,7 @@ class EntryContext:
     # consumer, and already skips itself when this is unavailable.
     price_difference: Decimal | None
     entered_at_ms: int
-    # The ask price observed at decision time (bot/session.py::
+    # The ask price observed at decision time (bot/session/execute_signal.py::
     # _ask_price_for_outcome) and stake -- not necessarily the exact fill
     # price, since orders are FOK market orders with no ceiling (see
     # strategies/polina.py::PolinaSettings.buy_slippage) and can fill

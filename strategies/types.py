@@ -19,3 +19,13 @@ class Outcome(StrEnum):
 class TimeInForce(StrEnum):
     FOK = "fok"
     GTC = "gtc"
+
+class BetSizingMode(StrEnum):
+    # A fresh cycle's first bet is bet_percent of the shared PortfolioBank's
+    # current balance -- see strategies/candle_streak.py::
+    # CandleStreakSettings.bet_percent.
+    PERCENT_OF_BANK = "percent_of_bank"
+    # A fresh cycle's first bet is always fixed_bet_amount, independent of
+    # the shared bank's balance -- see strategies/candle_streak.py::
+    # CandleStreakSettings.fixed_bet_amount.
+    FIXED = "fixed"

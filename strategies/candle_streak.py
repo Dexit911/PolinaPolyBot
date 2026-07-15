@@ -23,6 +23,18 @@ Why on_session_resolved() is not overridden:
     without duplicating or conflicting with the decisions evaluate()
     already made from the fast catalog. All cross-session state
     transitions happen inside evaluate() instead.
+
+Two ways to size a fresh cycle's first bet (CandleStreakSettings.
+bet_sizing_mode, see _base_bet_amount() below):
+    - PERCENT_OF_BANK (default): bet_percent of the shared PortfolioBank's
+      current balance -- several bots then all draw from, and grow/shrink
+      their stake with, the same shared bankroll.
+    - FIXED: always fixed_bet_amount, independent of the shared bank's
+      balance -- useful when a bot's stake should not move just because
+      other bots sharing the same bank won or lost.
+    Either way, _handle_loss's doubling math only ever multiplies whatever
+    _base_bet_amount() returned -- the recovery logic itself doesn't know
+    or care which mode produced the number it's doubling.
 """
 
 from __future__ import annotations
@@ -40,7 +52,7 @@ from strategies.candle_streak_state import (
     save_candle_streak_state,
 )
 from strategies.result import OrderIntent, StrategyResult
-from strategies.types import Outcome, OrderSide, TimeInForce
+from strategies.types import BetSizingMode, Outcome, OrderSide, TimeInForce
 from trading.funds import PortfolioBank
 from trading.trade_history import compute_pnl_usd
 
@@ -51,6 +63,15 @@ from trading.trade_history import compute_pnl_usd
 # only -- see _pending_age_warning() below, never changes a decision.
 _PENDING_WARNING_WINDOW_MULTIPLIER = 4
 
+# How many window-lengths an *unconfirmed* bet may keep retrying before
+# giving up outright -- unlike the warning above, this does change the
+# decision: past this point, on_order_result(submitted=True) is evidently
+# never coming (e.g. the exchange rejecting every FOK attempt), and
+# retrying forever would hold the shared trading slot (see
+# has_open_trade_cycle below) and starve every other bot indefinitely.
+# See _unconfirmed_giveup() below.
+_PENDING_GIVEUP_WINDOW_MULTIPLIER = 8
+
 
 @dataclass(frozen=True, slots=True)
 class CandleStreakSettings:
@@ -58,8 +79,11 @@ class CandleStreakSettings:
     streak_length: int
 
     # Fraction of the shared PortfolioBank's current balance staked on a
-    # fresh cycle's first bet -- e.g. 0.05 for 5%. See trading/funds.py::
-    # PortfolioBank.
+    # fresh cycle's first bet -- e.g. 0.05 for 5%. See trading/funds::
+    # PortfolioBank. Only actually used when bet_sizing_mode is
+    # PERCENT_OF_BANK (the default); still required and validated even in
+    # FIXED mode so switching back to PERCENT_OF_BANK later doesn't need a
+    # second settings edit.
     bet_percent: Decimal
 
     # Recovery attempts (doublings) allowed after a loss before giving up.
@@ -69,10 +93,32 @@ class CandleStreakSettings:
     # whole doubling/sizing math assumes prices stay close to 50/50.
     buy_slippage: Decimal
 
+    # Multiplier applied to the losing bet's amount for the next recovery
+    # attempt -- "doubling" is the strategy's name and its default (2), but
+    # this is configurable so a gentler (e.g. 1.5) or more aggressive
+    # recovery curve can be tuned per bot. See _handle_loss below.
+    doubling_multiplier: Decimal = Decimal("2")
+
+    # Which of bet_percent/fixed_bet_amount actually sizes a fresh cycle's
+    # first bet -- see _base_bet_amount() below. Defaults to the original,
+    # bank-relative behavior so existing configs (no bet_sizing_mode/
+    # fixed_bet_amount of their own) are unaffected.
+    bet_sizing_mode: BetSizingMode = BetSizingMode.PERCENT_OF_BANK
+
+    # Fixed USD amount staked on a fresh cycle's first bet -- required
+    # (and must be positive) only when bet_sizing_mode is FIXED; ignored
+    # otherwise. Kept independent of the shared PortfolioBank's balance,
+    # unlike bet_percent, which is the whole point of this mode: several
+    # bots drawing from one shared bank (see trading/funds::PortfolioBank)
+    # can still each stake a fixed amount instead of a moving share of a
+    # balance the others are also spending from.
+    fixed_bet_amount: Decimal | None = None
+
     def __post_init__(self) -> None:
         decimals = {
             "bet_percent": self.bet_percent,
             "buy_slippage": self.buy_slippage,
+            "doubling_multiplier": self.doubling_multiplier,
         }
         for name, value in decimals.items():
             if not isinstance(value, Decimal):
@@ -95,6 +141,22 @@ class CandleStreakSettings:
 
         if self.buy_slippage < 0:
             raise ValueError("buy_slippage must be 0 or greater")
+
+        if self.doubling_multiplier <= 1:
+            raise ValueError("doubling_multiplier must be greater than 1")
+
+        if not isinstance(self.bet_sizing_mode, BetSizingMode):
+            raise TypeError("bet_sizing_mode must be a BetSizingMode")
+
+        if self.bet_sizing_mode == BetSizingMode.FIXED:
+            if self.fixed_bet_amount is None:
+                raise ValueError(
+                    "fixed_bet_amount is required when bet_sizing_mode is FIXED"
+                )
+            if not isinstance(self.fixed_bet_amount, Decimal):
+                raise TypeError("fixed_bet_amount must be a Decimal")
+            if not self.fixed_bet_amount.is_finite() or self.fixed_bet_amount <= 0:
+                raise ValueError("fixed_bet_amount must be a positive, finite Decimal")
 
 
 class CandleStreakStrategy(BaseStrategy):
@@ -130,6 +192,8 @@ class CandleStreakStrategy(BaseStrategy):
         self._pending_entry_price = state.pending_entry_price
         self._doublings_so_far = state.doublings_so_far
         self._pending_placed_at_start = state.pending_placed_at_start
+        self._pending_confirmed = state.pending_confirmed
+        self._pending_first_attempted_at_start = state.pending_first_attempted_at_start
 
         # Same-session re-evaluation dedup only -- deliberately not
         # persisted (see strategies/candle_streak_state.py's module
@@ -137,14 +201,24 @@ class CandleStreakStrategy(BaseStrategy):
         # just means one harmless extra re-check on the first heartbeat.
         self._last_evaluated_slug: str | None = None
 
+        # Which market the most recent order attempt (_build_order) was
+        # actually built against -- read back by on_order_result() once
+        # execute_signal.py confirms it. Purely transient, like
+        # _last_evaluated_slug: never persisted, never loaded on restart.
+        self._last_attempt_market_slug: str | None = None
+        self._last_attempt_window_start: int | None = None
+
     @property
     def has_open_trade_cycle(self) -> bool:
-        """True from the moment a bet goes out (_place_bet) until it's
+        """True from the moment a bet is decided (_place_bet) until it's
         banked as a win or the recovery cap is hit (_reset_to_idle, called
-        by both _bank_win and _give_up) -- exactly the window bot/loop.py
+        by both _bank_win and _give_up) -- exactly the window bot/runner.py
         must keep this bot holding the shared trading slot for, since
         interrupting a martingale mid-recovery would lock in its losses
-        (see trading/funds.py::TradingSlotArbiter's no-preemption rule).
+        (see trading/funds::TradingSlotArbiter's no-preemption rule).
+        True even before confirmation/while retrying an unconfirmed
+        submission -- releasing early would let another bot take the slot
+        and block the retry from ever going through.
         """
         return self._pending_direction is not None
 
@@ -153,6 +227,24 @@ class CandleStreakStrategy(BaseStrategy):
         return self.settings.streak_length
 
     def evaluate(self, market: MarketSnapshot) -> StrategyResult:
+        # An already-decided bet that execute_signal.py hasn't confirmed
+        # as actually submitted yet (on_order_result was never called, or
+        # called with submitted=False) -- checked first and bypasses the
+        # session dedup below entirely, since "already acted this
+        # session" doesn't apply to a decision that never went through.
+        # Real-money entries can't just be silently dropped, so this
+        # keeps retrying the exact same direction/amount every heartbeat
+        # (fresh ask/token each time) until it's confirmed -- but only up
+        # to an explicit cap (_unconfirmed_giveup), not indefinitely: past
+        # that cap it's evidently never going to confirm, and holding the
+        # shared trading slot for it any longer would starve every other
+        # bot -- see _retry_pending_bet/_unconfirmed_giveup.
+        if self._pending_direction is not None and not self._pending_confirmed:
+            giveup = self._unconfirmed_giveup(market)
+            if giveup is not None:
+                return giveup
+            return self._retry_pending_bet(market)
+
         if market.market_slug == self._last_evaluated_slug:
             return StrategyResult(reason="Already acted this session", order=None)
 
@@ -195,6 +287,36 @@ class CandleStreakStrategy(BaseStrategy):
             "check whether the market/exchange is having issues."
         )
 
+    def _unconfirmed_giveup(self, market: MarketSnapshot) -> StrategyResult | None:
+        """None in the normal case -- an unconfirmed bet keeps retrying
+        every heartbeat regardless of how many sessions that spans (see
+        evaluate()'s docstring comment). Past
+        _PENDING_GIVEUP_WINDOW_MULTIPLIER window-lengths since the first
+        attempt, though, on_order_result(submitted=True) is evidently
+        never coming (e.g. the exchange rejecting every FOK attempt), and
+        this bet gives up outright -- the same has_open_trade_cycle ->
+        False transition a resolved loss past max_doublings triggers,
+        which lets bot/runner.py release the shared trading slot right
+        away instead of starving every other bot indefinitely.
+
+        Not a martingale loss: an order that never confirmed never became
+        a real position, so this must not increment _doublings_so_far
+        (unlike _handle_loss, which is for a confirmed bet that lost).
+        """
+        if self._pending_first_attempted_at_start is None:
+            return None
+
+        window_seconds = market.market_window_end - market.market_window_start
+        elapsed = market.market_window_start - self._pending_first_attempted_at_start
+        threshold = _PENDING_GIVEUP_WINDOW_MULTIPLIER * window_seconds
+        if elapsed <= threshold:
+            return None
+
+        return self._give_up(
+            f"Unconfirmed bet still not submitted after {elapsed}s "
+            f"(normally ~{window_seconds}s) -- giving up and releasing the trading slot"
+        )
+
     def _handle_pending_result_inner(self, market: MarketSnapshot) -> StrategyResult:
         if not market.market_history:
             # Catalog stale for this session -- don't mark as handled,
@@ -222,7 +344,7 @@ class CandleStreakStrategy(BaseStrategy):
 
     def _bank_win(self) -> StrategyResult:
         # compute_pnl_usd here is only for this log line -- it never feeds
-        # trading/funds.py::PortfolioBank, since bot/loop.py already
+        # trading/funds::PortfolioBank, since bot/settlement.py already
         # records this same trade's realized P&L once Gamma confirms it
         # (see PortfolioBank's own docstring on why double-counting would
         # result from also recording it here from this faster, self-
@@ -245,12 +367,13 @@ class CandleStreakStrategy(BaseStrategy):
                 f"Recovery cap ({self.settings.max_doublings} doublings) reached -- giving up"
             )
 
-        doubled_amount = self._pending_bet_amount * 2
+        doubled_amount = self._pending_bet_amount * self.settings.doubling_multiplier
         return self._place_bet(
             market,
             direction=self._pending_direction,
             amount=doubled_amount,
-            reason_prefix=f"Loss #{self._doublings_so_far}, doubling to",
+            reason_prefix=f"Loss #{self._doublings_so_far}, "
+            f"x{self.settings.doubling_multiplier} to",
         )
 
     def _give_up(self, reason: str) -> StrategyResult:
@@ -264,6 +387,8 @@ class CandleStreakStrategy(BaseStrategy):
         self._pending_entry_price = None
         self._doublings_so_far = 0
         self._pending_placed_at_start = None
+        self._pending_confirmed = False
+        self._pending_first_attempted_at_start = None
 
     def _check_for_streak(self, market: MarketSnapshot) -> StrategyResult:
         self._last_evaluated_slug = market.market_slug
@@ -279,7 +404,7 @@ class CandleStreakStrategy(BaseStrategy):
             return StrategyResult(reason="No streak detected", order=None)
 
         direction = Outcome.DOWN if streak_outcome == Outcome.UP else Outcome.UP
-        amount = self._bank.current_balance() * self.settings.bet_percent
+        amount = self._base_bet_amount()
 
         return self._place_bet(
             market,
@@ -288,7 +413,71 @@ class CandleStreakStrategy(BaseStrategy):
             reason_prefix=f"{streak_length}-streak of {streak_outcome.value.upper()} detected, betting",
         )
 
+    def _base_bet_amount(self) -> Decimal:
+        """A fresh cycle's first bet, before any doubling -- _handle_loss's
+        recovery math just multiplies whichever amount this returns, so
+        that logic stays identical regardless of how the base was sized.
+        """
+        if self.settings.bet_sizing_mode == BetSizingMode.FIXED:
+            assert self.settings.fixed_bet_amount is not None
+            return self.settings.fixed_bet_amount
+        return self._bank.current_balance() * self.settings.bet_percent
+
     def _place_bet(
+        self,
+        market: MarketSnapshot,
+        *,
+        direction: Outcome,
+        amount: Decimal,
+        reason_prefix: str,
+    ) -> StrategyResult:
+        """Commit to a fresh decision (new streak entry, or a doubled
+        recovery bet) and build its first order attempt.
+
+        Commits pending_direction/pending_bet_amount right away --
+        has_open_trade_cycle must go True from this instant, not once the
+        order is actually confirmed, so the shared trading slot (see
+        trading/funds::TradingSlotArbiter) is held through every retry
+        this decision takes rather than being lost to another bot
+        mid-retry. pending_confirmed starts False and only flips True in
+        on_order_result() below, once execute_signal.py reports the order
+        actually went through.
+
+        pending_first_attempted_at_start is set here, unconditionally --
+        _place_bet is only ever called to start a brand-new order attempt
+        (a fresh streak entry, or the next doubled recovery bet once the
+        previous one already confirmed and lost), never while an attempt
+        is already unconfirmed (that path retries via _retry_pending_bet
+        instead) -- so this always marks a genuinely new attempt's start,
+        which is exactly what _unconfirmed_giveup measures elapsed time
+        against.
+        """
+        self._pending_direction = direction
+        self._pending_bet_amount = amount
+        self._pending_confirmed = False
+        self._pending_first_attempted_at_start = market.market_window_start
+        return self._build_order(market, direction=direction, amount=amount, reason_prefix=reason_prefix)
+
+    def _retry_pending_bet(self, market: MarketSnapshot) -> StrategyResult:
+        """Try the already-decided, not-yet-confirmed bet again.
+
+        Reuses the committed direction/amount/doublings exactly as
+        decided -- never re-derives them from the current streak or bank
+        balance, so a retry can't accidentally turn into a second,
+        differently-sized decision. Only the ask/token are re-read from
+        market, since those move between heartbeats and across window
+        boundaries while a submission keeps failing.
+        """
+        assert self._pending_direction is not None
+        assert self._pending_bet_amount is not None
+        return self._build_order(
+            market,
+            direction=self._pending_direction,
+            amount=self._pending_bet_amount,
+            reason_prefix="Retrying unconfirmed bet:",
+        )
+
+    def _build_order(
         self,
         market: MarketSnapshot,
         *,
@@ -305,13 +494,14 @@ class CandleStreakStrategy(BaseStrategy):
 
         token_id = market.up_token_id if direction == Outcome.UP else market.down_token_id
 
-        self._pending_direction = direction
-        self._pending_bet_amount = amount
         self._pending_entry_price = ask
-        # Reset every time a bet actually goes out (fresh or doubled) --
-        # the warning above is about "is *this* pending bet unusually
-        # late to confirm," not the whole recovery cycle's own age.
-        self._pending_placed_at_start = market.market_window_start
+        # Which market this attempt actually went out against -- a retry
+        # can land on a later session than the one that first decided to
+        # bet (see _retry_pending_bet), so on_order_result() needs this
+        # to know which window's result the bet, once confirmed, is
+        # actually waiting on -- never the original decision's window.
+        self._last_attempt_market_slug = market.market_slug
+        self._last_attempt_window_start = market.market_window_start
         self._persist()
 
         return StrategyResult(
@@ -327,6 +517,32 @@ class CandleStreakStrategy(BaseStrategy):
             ),
         )
 
+    def on_order_result(self, *, submitted: bool) -> None:
+        """Confirms (or leaves unconfirmed) the bet _place_bet/
+        _retry_pending_bet just proposed -- see evaluate()'s docstring
+        comment for why an unconfirmed bet must never be read as a real
+        result.
+
+        submitted=False intentionally changes nothing: pending_direction/
+        pending_bet_amount/doublings_so_far all stay exactly as already
+        decided, so the very next heartbeat's evaluate() calls
+        _retry_pending_bet() again with the same decision -- no state to
+        roll back, because nothing was committed as *confirmed* yet.
+
+        submitted=True marks _last_attempt_market_slug (set by
+        _build_order, right before this call) as "acted on," and starts
+        the age-warning clock from _last_attempt_window_start -- both
+        anchored to whichever session the order actually landed in, not
+        the session that first decided to bet, since a retry can span
+        several sessions before finally going through.
+        """
+        if not submitted:
+            return
+        self._pending_confirmed = True
+        self._last_evaluated_slug = self._last_attempt_market_slug
+        self._pending_placed_at_start = self._last_attempt_window_start
+        self._persist()
+
     def _persist(self) -> None:
         save_candle_streak_state(
             CandleStreakState(
@@ -335,6 +551,8 @@ class CandleStreakStrategy(BaseStrategy):
                 pending_entry_price=self._pending_entry_price,
                 doublings_so_far=self._doublings_so_far,
                 pending_placed_at_start=self._pending_placed_at_start,
+                pending_confirmed=self._pending_confirmed,
+                pending_first_attempted_at_start=self._pending_first_attempted_at_start,
             ),
             path=self._state_path,
         )

@@ -40,16 +40,25 @@ python build_portable.py
 
 ### Orchestration chain
 
-`bot/supervisor.py::run_all_bots` (one task per enabled `BotInstance`, sharing one wallet) -> `bot/loop.py`
-(always-on per bot, decides when to start the next session) -> `bot/session.py::run_market_session` (one
-market window, calls `bot/heartbeat.py::run_heartbeat_once` on a timer until the window ends) ->
-`bot/heartbeat.py` (freezes one `MarketSnapshot`, asks the strategy to `evaluate()` it, returns a
-structured result) -> `bot/session.py::_execute_trade_signal` (slippage checks, claims the shared trading
-slot, then hands the order to a `TradeExecutor`).
+`bot/supervisor.py::run_all_bots` (one task per enabled `BotInstance`, sharing one wallet) -> `bot/
+runner.py::run_bot_loop` (always-on per bot, decides when to start the next session) -> `bot/session/
+run.py::run_market_session` (one market window, calls `bot/heartbeat.py::run_heartbeat_once` on a timer
+until the window ends) -> `bot/heartbeat.py` (freezes one `MarketSnapshot`, asks the strategy to
+`evaluate()` it, returns a structured result) -> `bot/session/execute_signal.py::execute_trade_signal`
+(slippage checks, claims the shared trading slot, then hands the order to a `TradeExecutor`). Once
+`run_market_session` returns, `bot/runner.py` hands the finished session to `bot/settlement.py::
+settle_session`, which resolves its outcome and fans it out to risk state, the shared bank, the ledger,
+and the strategy's `on_session_resolved()` hook.
+
+`bot/session/` is a package (`prepare.py` builds a window's starting `LiveMarketState`, `run.py` runs it
+until the window ends, `execute_signal.py` handles one trade signal, `formatting.py` is a log-text helper)
+— `bot/session/__init__.py` re-exports `initialize_market_state`/`run_market_session` so `bot/runner.py`
+doesn't need to know it's a package rather than one file.
 
 Each layer only does its own job: the supervisor never evaluates a strategy; the loop never places an
-order or knows about other bots; a session never decides what the *next* session should be; a heartbeat
-never sleeps, retries, or logs.
+order or knows about other bots; a session never decides what the *next* session should be, or how a
+resolved outcome updates risk/history/bank (that's `bot/settlement.py`); a heartbeat never sleeps,
+retries, or logs.
 
 ### Multi-bot: manifest, supervisor, and the shared trading slot
 
@@ -69,17 +78,19 @@ not coordinated across process boundaries.
   (`trading/instances.py::default_instance_from_legacy_configs`) — this is what makes `--market`/
   `--strategy` and "no manifest yet" both flow through the exact same `run_all_bots` path as a real
   multi-bot manifest, rather than a second code path.
-- **`trading/funds.py::BalanceService`** is the only thing that queries the real wallet balance — cached
-  briefly (TTL + force-refresh after a fill) so N bots' loop iterations collapse to about one real balance
-  call instead of one per bot. It also runs the *global* wallet floor/ceiling (`trading/risk_rules.py::
-  check_wallet_rules`); each bot's own consecutive-loss breaker (`check_loss_limit`) stays per-bot.
-- **`trading/funds.py::TradingSlotArbiter`** is the money model: rather than give each bot its own dollar
-  budget, only **one bot may be trading at any moment**. When the slot is free and several bots claim it
-  within a short arbitration window, the highest-priority claimant wins; everyone else's trade for that
-  window is skipped (logged as `slot_blocked`), not queued. **No preemption, ever** — once granted, a bot
-  keeps the slot until its own strategy says it's done (`strategies/base.py::BaseStrategy.
-  has_open_trade_cycle`, default `False`; `CandleStreakStrategy` overrides it to stay `True` through an
-  open martingale recovery, since interrupting one mid-cycle would lock in its losses).
+- **`trading/funds/`** is a package (re-exported flat from `trading/funds/__init__.py`, so callers just
+  write `from trading.funds import ...`): `balance.py::BalanceService` is the only thing that queries the
+  real wallet balance — cached briefly (TTL + force-refresh after a fill) so N bots' loop iterations
+  collapse to about one real balance call instead of one per bot, and also runs the *global* wallet
+  floor/ceiling (`trading/risk_rules.py::check_wallet_rules`; each bot's own consecutive-loss breaker,
+  `check_loss_limit`, stays per-bot). `arbiter.py::TradingSlotArbiter` is the money model: rather than give
+  each bot its own dollar budget, only **one bot may be trading at any moment**. When the slot is free and
+  several bots claim it within a short arbitration window, the highest-priority claimant wins; everyone
+  else's trade for that window is skipped (logged as `slot_blocked`), not queued. **No preemption, ever** —
+  once granted, a bot keeps the slot until its own strategy says it's done (`strategies/base.py::
+  BaseStrategy.has_open_trade_cycle`, default `False`; `CandleStreakStrategy` overrides it to stay `True`
+  through an open martingale recovery, since interrupting one mid-cycle would lock in its losses).
+  `bank.py::PortfolioBank` is the shared, simulated bankroll every bot's bet sizing draws from.
 - **`bot/logging_setup.py::CURRENT_BOT_ID`** (a `ContextVar`, set once per bot task by the supervisor) is
   how every log line gets attributed to the right bot without threading a logger/id through every call
   site — asyncio copies context into `create_task`/`to_thread`, so a bot's own background prep task and
@@ -128,29 +139,51 @@ special-casing it per strategy.
 ### Two ways to learn a window's price-to-beat
 
 - **REST** (`market/price_to_beat.py::get_price_to_beat`): fine for joining a session already in progress.
-- **RTDS boundary-prep** (`get_price_to_beat_from_rtds`): required when `TimeframeConfig.allow_join_active_session`
-  is `False` (currently 5m — REST is unreliable right at window start for that timeframe) or when the active
-  strategy needs one (`FEEDS_REQUIRING_BOUNDARY_PREP`). `bot/session.py::initialize_market_state` sleeps
-  until shortly before the target boundary, then captures the anchor price live. `bot/loop.py` starts this
-  prep for the *next* window in the background as soon as the current session starts (not after it ends),
-  since the capture window is short and would otherwise usually be missed. Each bot does this
-  independently — N bots each open their own short-lived RTDS socket around their own boundaries (no
-  shared connection pooling yet).
+- **RTDS boundary-prep** (via `market/price_service.py::PriceService.get_anchor_price`): required when
+  `TimeframeConfig.allow_join_active_session` is `False` (currently 5m — REST is unreliable right at window
+  start for that timeframe) or when the active strategy needs one (`FEEDS_REQUIRING_BOUNDARY_PREP`).
+  `bot/session/prepare.py::initialize_market_state` sleeps until shortly before the target boundary, then
+  captures the anchor price live. `bot/runner.py` starts this prep for the *next* window in the background
+  as soon as the current session starts (not after it ends), since the capture window is short and would
+  otherwise usually be missed.
+
+### Shared RTDS connections (`market/rtds_hub.py` / `market/price_service.py`)
+
+Every bot session that needs Chainlink prices used to open its own RTDS websocket — one long-running
+connection per session for the continuous `current_price` feed, plus a separate one-shot connection for
+each window's anchor-price capture. With several bots trading the same underlying symbol at different
+timeframes (e.g. `btc-5m` and `btc-15m` both watching Chainlink BTC), that's several redundant sockets
+against the same feed.
+
+- **`market/rtds_hub.py::RTDSHub`** keeps exactly one connection open per distinct `rtds_symbol`, ref-counted
+  across every subscriber (continuous listeners and one-shot boundary captures alike) — the connection opens
+  on the first subscriber and closes once the last one unsubscribes. Constructed once per process by `bot/
+  supervisor.py`, which also prewarms every configured market's connection up front
+  (`_prewarm_all_markets`), pinned for the process lifetime.
+- **`market/price_service.py::PriceService`** is the adapter everything else calls — `market/listeners.py`'s
+  continuous `current_price` feed and boundary-prep's anchor-price capture alike. Bots/strategies never
+  import `market.rtds_hub` directly; `PriceService` is the only intended caller, and it falls back to a
+  standalone connection (`market/price_to_beat.py::get_price_to_beat_from_rtds`) if the hub produces no tick
+  at all for a boundary.
+- Both the hub's shared connection (`market/rtds_hub.py::_run_symbol_connection`) and a session's own
+  standalone one (`market/listeners.py::run_chainlink_price_listener`) share one wire-parsing/reconnect
+  implementation, `market/rtds.py::run_rtds_connection_loop` — a wire-protocol change only needs to happen
+  once.
 
 ### Execution boundary
 
 `trading/execution.py::TradeExecutor` (Protocol) has two implementations: `PaperExecutor` (simulated,
-in-process) and `LiveExecutor` (real orders via `py_clob_client_v2`). `bot/session.py` never knows which
-one is active; it's shared by every bot instance in the process. Order gating happens in three layers:
-`trading/session_rules.py` (per-session, checked every heartbeat — trade count, active window, schedule),
-`trading/risk_rules.py` (per-bot consecutive-loss breaker, checked once per session-start attempt, plus the
-global wallet floor/ceiling now living in `trading/funds.py::BalanceService`), and the shared
-`TradingSlotArbiter` claim right before submission (see "Multi-bot" above).
+in-process) and `LiveExecutor` (real orders via `py_clob_client_v2`). `bot/session/execute_signal.py` never
+knows which one is active; it's shared by every bot instance in the process. Order gating happens in three
+layers: `trading/session_rules.py` (per-session, checked every heartbeat — trade count, active window,
+schedule), `trading/risk_rules.py` (per-bot consecutive-loss breaker, checked once per session-start
+attempt, plus the global wallet floor/ceiling now living in `trading/funds/balance.py::BalanceService`),
+and the shared `TradingSlotArbiter` claim right before submission (see "Multi-bot" above).
 
 ### GUI never touches bot internals
 
 `ui/` is a Tkinter app that edits `configs/*.py` (via `ui/config_writer.py`/`ui/instances_store.py`) and
-displays logs/history, but **never imports `bot.loop`/`bot.session`/`bot.supervisor`**. The Run tab's Start
+displays logs/history, but **never imports `bot.runner`/`bot.session`/`bot.supervisor`**. The Run tab's Start
 button always launches `python main.py` (no args — runs every enabled bot from `configs/instances.py`) as a
 subprocess (`ui/bot_process.py`) — this is intentional so the GUI and CLI can never drift onto two
 different code paths for actually running the bot. `bot/process_lock.py` is still one lock per process, so
@@ -196,10 +229,10 @@ preserved through the standard-prefix match, never translated).
 |---|---|
 | `auth/` | Wallet setup, `.env` credential storage, building the Polymarket `ClobClient` |
 | `configs/` | Static config: markets, timeframe windows, default strategy/risk/trading settings, and the multi-bot manifest (`instances.py`, UI-generated) |
-| `bot/` | Orchestration: multi-bot supervisor, per-bot always-on loop, one market session, heartbeat evaluation, logging, process lock |
-| `market/` | Live market data: Gamma slug/token lookup, CLOB order books, Chainlink/RTDS price feed, listeners |
+| `bot/` | Orchestration: multi-bot supervisor, per-bot always-on loop (`runner.py`), one market session (`session/`), post-session settlement (`settlement.py`), heartbeat evaluation, logging, process lock |
+| `market/` | Live market data: Gamma slug/token lookup, CLOB order books, Chainlink/RTDS price feed (`rtds.py`/`rtds_hub.py`/`price_service.py`), listeners |
 | `strategies/` | Trading logic — turns a `MarketSnapshot` into a `StrategyResult` (trade or not) |
-| `trading/` | Turns a trade signal into an order: session/risk gating, execution, shared-wallet coordination (`funds.py`), the multi-bot manifest shape (`instances.py`), and `outcome_catalog/` (self-computed history) |
+| `trading/` | Turns a trade signal into an order: session/risk gating, execution, shared-wallet coordination (`funds/`), the multi-bot manifest shape (`instances.py`), and `outcome_catalog/` (self-computed history) |
 | `ui/` | Tkinter GUI — roster + per-bot/global tabs, launches the bot as a subprocess, never imports orchestration code directly |
 | `tests/` | Pytest unit tests — no network, no real waiting |
 | `data_analysis/` | Standalone offline analysis scripts (e.g. Telonex dataset pipeline) — not part of the live trading path |
@@ -225,6 +258,6 @@ preserved through the standard-prefix match, never translated).
 - **The shared trading slot never preempts.** A lower-priority bot mid-cycle (e.g. CandleStreak recovering
   from a loss) keeps the slot across sessions until it wins or gives up, even if a higher-priority bot
   wants it in the meantime — see `strategies/base.py::BaseStrategy.has_open_trade_cycle` and `trading/
-  funds.py::TradingSlotArbiter`.
+  funds/arbiter.py::TradingSlotArbiter`.
 - **Enabling/disabling or reordering a bot in the roster only takes effect on the next Start** — there's no
   live IPC into a running subprocess to stop or re-prioritize one bot without restarting the whole process.

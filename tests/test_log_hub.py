@@ -70,8 +70,9 @@ def test_release_by_the_holder_clears_holder_and_waiters():
 
 
 def test_release_by_a_non_holder_is_ignored():
-    """Defense in depth: bot/loop.py/session.py only ever log a release
-    after arbiter.release() succeeds for the current holder, but the UI
+    """Defense in depth: bot/runner.py/session/execute_signal.py only ever
+    log a release after arbiter.release() succeeds for the current holder,
+    but the UI
     parses text -- a stray/duplicate line from anyone else must not wipe
     out a real holder.
     """

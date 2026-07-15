@@ -11,7 +11,7 @@ Easy idea:
     starts from a fresh CandleStreakState() rather than loading this
     file, so a process restart always resets to no pending bet, even
     mid-recovery-cycle. Bet sizing itself no longer lives here at all --
-    see trading/funds.py::PortfolioBank, the shared bankroll every bot's
+    see trading/funds::PortfolioBank, the shared bankroll every bot's
     fresh-cycle bet is sized against.
 
 Why a plain JSON file, not trading/trade_history.py's .jsonl pattern:
@@ -63,6 +63,20 @@ class CandleStreakState:
     # Polymarket-side outage skipped several windows in a row. Never
     # affects any trading decision, see strategies/candle_streak.py.
     pending_placed_at_start: int | None = None
+    # False from the moment pending_direction is decided until
+    # on_order_result(submitted=True) confirms the order actually went
+    # through -- see strategies/candle_streak.py::evaluate(). While False,
+    # a window's outcome must never be read as this bet's result (there is
+    # no real bet yet to have won or lost); the strategy instead retries
+    # the same pending_direction/pending_bet_amount on every heartbeat.
+    pending_confirmed: bool = False
+    # Unix seconds of the window-start the *first* attempt at the current
+    # pending bet was made during -- set once in _place_bet and never
+    # touched by retries (unlike pending_placed_at_start, which is only
+    # ever set once confirmed). This is what an unconfirmed retry's own
+    # give-up cap measures its age against -- see strategies/
+    # candle_streak.py::_PENDING_GIVEUP_WINDOW_MULTIPLIER.
+    pending_first_attempted_at_start: int | None = None
 
     def to_json_dict(self) -> dict:
         return {
@@ -77,6 +91,8 @@ class CandleStreakState:
             ),
             "doublings_so_far": self.doublings_so_far,
             "pending_placed_at_start": self.pending_placed_at_start,
+            "pending_confirmed": self.pending_confirmed,
+            "pending_first_attempted_at_start": self.pending_first_attempted_at_start,
         }
 
 

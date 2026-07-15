@@ -3,8 +3,8 @@
 This file owns the act of executing an order. PaperExecutor is a dry-run
 that never leaves the process. LiveExecutor places real orders against
 Polymarket's CLOB via py_clob_client_v2. Both implement the same
-TradeExecutor shape, so callers (bot/session.py) don't need to know or
-care which one is active.
+TradeExecutor shape, so callers (bot/session/execute_signal.py) don't
+need to know or care which one is active.
 """
 
 import asyncio

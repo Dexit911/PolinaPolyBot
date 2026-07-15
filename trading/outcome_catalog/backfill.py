@@ -17,7 +17,7 @@ Why this file, not catalog.py itself:
     real answers and hands them to OutcomeCatalog.seed_gamma_backfill().
     Same shape as trading/outcome_resolution.py and trading/pending_
     resolution.py: Gamma-facing. The final seeded list is still returned
-    for the caller (bot/loop.py) to log as a whole, but "still waiting"
+    for the caller (bot/runner.py) to log as a whole, but "still waiting"
     progress updates are logged directly here -- same precedent as
     trading/pending_resolution.py's own "still not resolved by Gamma yet"
     retries, which log the same way for the same reason.
@@ -92,7 +92,7 @@ async def backfill_outcome_catalog(
     retried until Gamma actually resolves it, never recorded as unknown.
 
     Returns every (start_ts, outcome) pair seeded, oldest first, so the
-    caller (bot/loop.py) can log the completed list as a whole.
+    caller (bot/runner.py) can log the completed list as a whole.
     """
     oldest_start_ts = before_start_ts - count * config.window_seconds
     entries: list[tuple[int, Outcome]] = []

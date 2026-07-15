@@ -87,7 +87,7 @@ def build_strategy(
     default file path and is ignored by strategies that don't persist
     state. Both are per-bot overrides for a multi-instance manifest.
 
-    bank is the shared trading/funds.py::PortfolioBank every bot's task
+    bank is the shared trading/funds::PortfolioBank every bot's task
     constructs once and passes through here -- required for
     "candle_streak" (its bet sizing reads it directly), ignored by
     strategies that don't use it (e.g. "polina").

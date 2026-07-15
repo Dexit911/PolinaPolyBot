@@ -9,7 +9,7 @@ whatever reads it (trade_history's win/loss stats, or the risk circuit
 breaker), since it looks exactly as valid as a real one.
 
 So the only fallback now is time: if this returns None, the caller
-(bot/loop.py) records the session as pending, and trading/pending_
+(bot/settlement.py) records the session as pending, and trading/pending_
 resolution.py retries it later, once Gamma has actually settled. See
 trading/trade_history.py::update_resolved_outcome for how a pending record
 gets fixed in place once that happens.

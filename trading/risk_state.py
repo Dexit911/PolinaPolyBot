@@ -3,7 +3,7 @@
 Unlike SessionState (recreated fresh for every market window), this lives
 for the life of the bot process -- it's what lets a rule reason about "N
 losses in a row" across sessions, not just within one. Created once in
-bot/loop.py and threaded through every iteration.
+bot/runner.py and threaded through every iteration.
 """
 
 from dataclasses import dataclass
