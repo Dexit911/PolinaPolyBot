@@ -34,7 +34,7 @@ from trading.instances import validate_instances
 from trading.outcome_catalog.ui_snapshot import load_outcome_catalog_snapshot, snapshot_path_for_bot
 from trading.schedule import BlackoutWindow, ScheduleConfig
 from ui import instances_store
-from ui.i18n import t
+from ui.i18n import BET_SIZING_MODE_EN, BET_SIZING_MODE_RU, t
 from ui.log_hub import LogHub, extract_bot_id
 from ui.log_translate import translate_log_line
 from ui.tabs._widgets import (
@@ -162,7 +162,7 @@ class BotSettingsTab(ttk.Frame):
             )
             self._bet_sizing_mode = ttk.Combobox(
                 self._fields_frame,
-                values=[mode.value for mode in BetSizingMode],
+                values=[BET_SIZING_MODE_RU[mode.value] for mode in BetSizingMode],
                 width=21,
                 state="readonly",
             )
@@ -192,7 +192,7 @@ class BotSettingsTab(ttk.Frame):
     def _set_candle_streak_sizing_widgets(self, settings: CandleStreakSettings) -> None:
         assert self._bet_sizing_mode is not None
         assert self._fixed_bet_amount is not None
-        self._bet_sizing_mode.set(settings.bet_sizing_mode.value)
+        self._bet_sizing_mode.set(BET_SIZING_MODE_RU[settings.bet_sizing_mode.value])
         self._fixed_bet_amount.delete(0, "end")
         self._fixed_bet_amount.insert(0, decimal_to_entry_text(settings.fixed_bet_amount))
 
@@ -282,7 +282,9 @@ class BotSettingsTab(ttk.Frame):
             if strategy_key == "candle_streak":
                 assert self._bet_sizing_mode is not None
                 assert self._fixed_bet_amount is not None
-                kwargs["bet_sizing_mode"] = BetSizingMode(self._bet_sizing_mode.get())
+                kwargs["bet_sizing_mode"] = BetSizingMode(
+                    BET_SIZING_MODE_EN[self._bet_sizing_mode.get()]
+                )
                 kwargs["fixed_bet_amount"] = parse_optional_decimal(
                     self._fixed_bet_amount.get(), t("Fixed bet amount")
                 )
@@ -462,13 +464,40 @@ class BotLogTab(ttk.Frame):
         super().__init__(parent, padding=12)
         self._log_hub = log_hub
         self._bot_id: str | None = None
+        # Only the currently selected notebook tab is worth spending
+        # translate_log_line()/Text-widget-insert work on -- see set_active()
+        # below. Starts inactive: ui/app.py only ever marks this active once
+        # the Logs sub-tab is actually the one selected, and this tab isn't
+        # even attached to the notebook by default (Settings is shown
+        # first when a bot is selected).
+        self._active = False
+        self._needs_reload = True
         self._build()
         log_hub.subscribe(self._on_new_lines)
 
+    def set_active(self, active: bool) -> None:
+        """Called by ui/app.py whenever this tab becomes the one actually
+        shown (active=True) or stops being shown (active=False, whether
+        because another sub-tab was picked or the roster moved to a
+        different bot/GLOBAL entirely). While inactive, _on_new_lines()
+        below skips translating/inserting every incoming line -- there is
+        nothing on screen for that work to be visible on -- and instead
+        just remembers that a catch-up reload is owed, done here in one
+        batched shot instead of continuously in the background.
+        """
+        self._active = active
+        if active and self._needs_reload:
+            self._reload_from_history()
+            self._refresh_outcome_strip()
+            self._needs_reload = False
+
     def set_bot_id(self, bot_id: str) -> None:
         self._bot_id = bot_id
-        self._reload_from_history()
-        self._refresh_outcome_strip()
+        if self._active:
+            self._reload_from_history()
+            self._refresh_outcome_strip()
+        else:
+            self._needs_reload = True
 
     def _build(self) -> None:
         self._outcome_strip = ttk.Frame(self)
@@ -506,6 +535,13 @@ class BotLogTab(ttk.Frame):
     def _on_new_lines(self, lines: list[str]) -> None:
         if self._bot_id is None:
             return
+        if not self._active:
+            # Nothing on screen to update -- remember to catch up (a full
+            # reload from LogHub's own bounded history) once this tab is
+            # actually shown again instead of translating/inserting every
+            # line as it arrives for a Text widget nobody can see.
+            self._needs_reload = True
+            return
         matching = [line for line in lines if extract_bot_id(line) == self._bot_id]
         if not matching:
             return
@@ -514,11 +550,16 @@ class BotLogTab(ttk.Frame):
             self._refresh_outcome_strip()
 
     def _append_lines(self, lines: list[str]) -> None:
+        if not lines:
+            return
         translate = self._translate_logs_var.get()
+        shown_lines = [translate_log_line(line) if translate else line for line in lines]
+        # One insert() call for the whole batch, not one per line -- each
+        # Tk widget call has fixed overhead, which dominates for a several-
+        # thousand-line reload.
+        text = "\n".join(shown_lines) + "\n"
         self._log_text.configure(state="normal")
-        for line in lines:
-            shown = translate_log_line(line) if translate else line
-            self._log_text.insert("end", shown + "\n")
+        self._log_text.insert("end", text)
         total = int(self._log_text.index("end-1c").split(".")[0])
         if total > _MAX_LOG_LINES:
             self._log_text.delete("1.0", f"{total - _MAX_LOG_LINES + 1}.0")

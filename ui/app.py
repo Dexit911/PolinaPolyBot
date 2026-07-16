@@ -118,6 +118,13 @@ class App:
 
         self._reload_by_widget: dict[tk.Widget, object] = {}
         self._current_selection: str | None = "__unset__"  # sentinel, never a real bot_id
+        # Whichever notebook tab is actually on screen right now -- RunTab/
+        # BotLogTab use this (via set_active(), duck-typed rather than
+        # imported here) to skip translating/inserting every incoming log
+        # line into a Text widget nobody can currently see (see their own
+        # set_active() docstrings). Every other tab just doesn't define
+        # set_active, so this is a no-op for them.
+        self._active_widget: tk.Widget | None = None
         self._show_global()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -132,7 +139,27 @@ class App:
             self._notebook.add(widget, text=label)
             self._reload_by_widget[widget] = reload_fn
         if tabs:
+            self._set_active_widget(tabs[0][0])
             tabs[0][2]()
+
+    def _set_active_widget(self, widget: tk.Widget | None) -> None:
+        """Tell whichever widget just stopped/started being the one shown
+        in the notebook -- see self._active_widget's own comment. Duck-
+        typed (getattr rather than isinstance) so this file doesn't need
+        to import RunTab/BotLogTab just to recognize them; any tab without
+        set_active is simply not interested in this and nothing happens.
+        """
+        if widget is self._active_widget:
+            return
+        if self._active_widget is not None:
+            deactivate = getattr(self._active_widget, "set_active", None)
+            if deactivate is not None:
+                deactivate(False)
+        self._active_widget = widget
+        if widget is not None:
+            activate = getattr(widget, "set_active", None)
+            if activate is not None:
+                activate(True)
 
     def _show_global(self) -> None:
         self._current_selection = None
@@ -165,6 +192,7 @@ class App:
         if not selection:
             return
         widget = self._notebook.nametowidget(selection)
+        self._set_active_widget(widget)
         reload_fn = self._reload_by_widget.get(widget)
         if reload_fn is not None:
             reload_fn()

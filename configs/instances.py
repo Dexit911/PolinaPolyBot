@@ -14,6 +14,7 @@ from decimal import Decimal
 
 from strategies.candle_streak import CandleStreakSettings
 from strategies.polina import PolinaSettings
+from strategies.types import BetSizingMode
 from trading.instances import BotInstance, validate_instances
 from trading.schedule import BlackoutWindow, ScheduleConfig, Weekday
 
@@ -30,6 +31,8 @@ BOT_INSTANCES: tuple[BotInstance, ...] = (
             max_doublings=4,
             buy_slippage=Decimal("0.10"),
             doubling_multiplier=Decimal("2"),
+            bet_sizing_mode=BetSizingMode.FIXED,
+            fixed_bet_amount=Decimal("5"),
         ),
         schedule=ScheduleConfig(
             enabled=False,
@@ -56,6 +59,8 @@ BOT_INSTANCES: tuple[BotInstance, ...] = (
             max_doublings=4,
             buy_slippage=Decimal("0.10"),
             doubling_multiplier=Decimal("2"),
+            bet_sizing_mode=BetSizingMode.FIXED,
+            fixed_bet_amount=Decimal("5"),
         ),
         schedule=ScheduleConfig(
             enabled=False,
@@ -82,6 +87,8 @@ BOT_INSTANCES: tuple[BotInstance, ...] = (
             max_doublings=4,
             buy_slippage=Decimal("0.10"),
             doubling_multiplier=Decimal("2"),
+            bet_sizing_mode=BetSizingMode.FIXED,
+            fixed_bet_amount=Decimal("5"),
         ),
         schedule=ScheduleConfig(
             enabled=False,
@@ -108,6 +115,8 @@ BOT_INSTANCES: tuple[BotInstance, ...] = (
             max_doublings=4,
             buy_slippage=Decimal("0.10"),
             doubling_multiplier=Decimal("2"),
+            bet_sizing_mode=BetSizingMode.FIXED,
+            fixed_bet_amount=Decimal("5"),
         ),
         schedule=ScheduleConfig(
             enabled=False,
@@ -134,6 +143,8 @@ BOT_INSTANCES: tuple[BotInstance, ...] = (
             max_doublings=4,
             buy_slippage=Decimal("0.10"),
             doubling_multiplier=Decimal("2"),
+            bet_sizing_mode=BetSizingMode.FIXED,
+            fixed_bet_amount=Decimal("5"),
         ),
         schedule=ScheduleConfig(
             enabled=False,
@@ -160,6 +171,8 @@ BOT_INSTANCES: tuple[BotInstance, ...] = (
             max_doublings=4,
             buy_slippage=Decimal("0.10"),
             doubling_multiplier=Decimal("2"),
+            bet_sizing_mode=BetSizingMode.FIXED,
+            fixed_bet_amount=Decimal("5"),
         ),
         schedule=ScheduleConfig(
             enabled=False,
@@ -186,6 +199,8 @@ BOT_INSTANCES: tuple[BotInstance, ...] = (
             max_doublings=4,
             buy_slippage=Decimal("0.10"),
             doubling_multiplier=Decimal("2"),
+            bet_sizing_mode=BetSizingMode.FIXED,
+            fixed_bet_amount=Decimal("5"),
         ),
         schedule=ScheduleConfig(
             enabled=False,
@@ -212,6 +227,8 @@ BOT_INSTANCES: tuple[BotInstance, ...] = (
             max_doublings=4,
             buy_slippage=Decimal("0.10"),
             doubling_multiplier=Decimal("2"),
+            bet_sizing_mode=BetSizingMode.FIXED,
+            fixed_bet_amount=Decimal("5"),
         ),
         schedule=ScheduleConfig(
             enabled=False,
@@ -238,6 +255,8 @@ BOT_INSTANCES: tuple[BotInstance, ...] = (
             max_doublings=4,
             buy_slippage=Decimal("0.10"),
             doubling_multiplier=Decimal("2"),
+            bet_sizing_mode=BetSizingMode.FIXED,
+            fixed_bet_amount=Decimal("5"),
         ),
         schedule=ScheduleConfig(
             enabled=False,
@@ -264,6 +283,8 @@ BOT_INSTANCES: tuple[BotInstance, ...] = (
             max_doublings=4,
             buy_slippage=Decimal("0.10"),
             doubling_multiplier=Decimal("2"),
+            bet_sizing_mode=BetSizingMode.FIXED,
+            fixed_bet_amount=Decimal("5"),
         ),
         schedule=ScheduleConfig(
             enabled=False,

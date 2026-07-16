@@ -33,9 +33,27 @@ class RunTab(ttk.Frame):
         self._bot_process = bot_process
         self._log_hub = log_hub
         self._state = "idle"  # idle | running | stopping
+        # Same idea as ui/tabs/bot_tabs.py::BotLogTab -- only translate/
+        # insert into the Text widget while this tab is actually the one
+        # selected in the notebook (see ui/app.py::_set_active_widget()).
+        # Starts inactive: Run isn't the first GLOBAL sub-tab shown either.
+        self._active = False
+        self._needs_reload = True
         self._build()
         log_hub.subscribe(self._on_new_lines)
         self.after(_POLL_INTERVAL_MS, self._poll)
+
+    def set_active(self, active: bool) -> None:
+        self._active = active
+        if active and self._needs_reload:
+            self._reload_from_history()
+            self._needs_reload = False
+
+    def _reload_from_history(self) -> None:
+        self._log_text.configure(state="normal")
+        self._log_text.delete("1.0", "end")
+        self._log_text.configure(state="disabled")
+        self._append_lines(self._log_hub.history()[-_MAX_LOG_LINES:])
 
     def _build(self) -> None:
         top = ttk.Frame(self)
@@ -201,11 +219,21 @@ class RunTab(ttk.Frame):
         self.after(_POLL_INTERVAL_MS, self._poll)
 
     def _on_new_lines(self, lines: list[str]) -> None:
+        if not self._active:
+            self._needs_reload = True
+            return
+        self._append_lines(lines)
+
+    def _append_lines(self, lines: list[str]) -> None:
+        if not lines:
+            return
         translate = self._translate_logs_var.get()
+        shown_lines = [translate_log_line(line) if translate else line for line in lines]
+        # One insert() call for the whole batch, not one per line -- see
+        # ui/tabs/bot_tabs.py::BotLogTab._append_lines for why.
+        text = "\n".join(shown_lines) + "\n"
         self._log_text.configure(state="normal")
-        for line in lines:
-            shown = translate_log_line(line) if translate else line
-            self._log_text.insert("end", shown + "\n")
+        self._log_text.insert("end", text)
 
         total = int(self._log_text.index("end-1c").split(".")[0])
         if total > _MAX_LOG_LINES:

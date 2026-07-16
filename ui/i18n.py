@@ -44,6 +44,7 @@ RU: dict[str, str] = {
     "Start trade amount (USD)": "Начальная сумма сделки (USD)",
     "Bet percent (0-1)": "Процент ставки (0-1)",
     "Max doublings": "Макс. удвоений",
+    "Doubling multiplier": "Множитель удвоения",
 
     # --- risk tab ---
     "Min wallet balance (USD, blank = off)": "Мин. баланс кошелька (USD, пусто = выкл)",
@@ -238,6 +239,11 @@ RU: dict[str, str] = {
     # --- bot_tabs ---
     "Bot {bot_id!r} no longer exists.": "Бот {bot_id!r} больше не существует.",
     "Strategy settings": "Настройки стратегии",
+    "Bet sizing mode": "Режим расчёта ставки",
+    "Fixed bet amount (USD, if mode=fixed)": (
+        "Фиксированная сумма ставки (USD, если режим = фиксированная)"
+    ),
+    "Fixed bet amount": "Фиксированная сумма ставки",
 
     # --- stats tab ---
     "Stats": "Статистика",
@@ -276,6 +282,17 @@ WEEKDAY_RU: dict[str, str] = {
     "Sunday": "Воскресенье",
 }
 WEEKDAY_EN: dict[str, str] = {ru: en for en, ru in WEEKDAY_RU.items()}
+
+# BetSizingMode's own .value strings (see strategies/types.py) are plain
+# snake_case, not meant to be shown to a user directly -- same shape as
+# WEEKDAY_RU/WEEKDAY_EN above: the combobox displays this dict's Russian
+# values, and the reverse dict maps a selection back to the .value string
+# CandleStreakSettings actually expects.
+BET_SIZING_MODE_RU: dict[str, str] = {
+    "percent_of_bank": "Процент от банка",
+    "fixed": "Фиксированная сумма",
+}
+BET_SIZING_MODE_EN: dict[str, str] = {ru: en for en, ru in BET_SIZING_MODE_RU.items()}
 
 
 def t(text: str, **kwargs: object) -> str:
