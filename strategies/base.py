@@ -79,7 +79,7 @@ class BaseStrategy(ABC):
 
         Returns an optional short human-readable note describing what
         changed (e.g. "last bet lost, doubling") -- callers log it via
-        bot/logging_setup.py::log_trade_event if not None, same as
+        logging_setup.py::log_trade_event if not None, same as
         evaluate()'s StrategyResult.reason, so strategies stay pure
         decision logic and never do their own logging. None means nothing
         worth reporting (the default no-op, or e.g. still awaiting a
@@ -93,7 +93,7 @@ class BaseStrategy(ABC):
         """
         return None
 
-    def on_order_result(self, *, submitted: bool) -> None:
+    def on_order_result(self, *, submitted: bool, slot_denied: bool = False) -> None:
         """Called once per order evaluate() actually proposed (i.e. only
         when StrategyResult.order was not None), right after
         bot/session/execute_signal.py finished trying to act on it.
@@ -101,7 +101,14 @@ class BaseStrategy(ABC):
         went through; False for every other reason it didn't -- a
         slippage guard blocking it, the shared trading slot being denied,
         or the executor itself rejecting it (see trading/execution.py::
-        ExecutionResult.success).
+        ExecutionResult.success). slot_denied is True only for the
+        shared-trading-slot-denied case (trading/funds::TradingSlotArbiter
+        .try_claim returning granted=False) -- always False when submitted
+        is True. It can only ever fire for a decision that has never held
+        the slot (once granted, the arbiter treats every later claim from
+        the same bot_id as "already holding", never denied), so it's a
+        reliable signal that this decision made zero progress, not a
+        genuine in-flight retry.
 
         Default no-op -- most strategies (e.g. PolinaStrategy) place at
         most one trade per session with no cross-session memory of it, so
@@ -113,8 +120,11 @@ class BaseStrategy(ABC):
         bet" as "the bet happened" -- e.g. CandleStreakStrategy, which
         would otherwise start reading a future window's outcome as
         confirming or denying a bet that was never placed. It also uses
-        submitted=False to keep retrying the same decision on the very
-        next heartbeat instead of waiting for the next session, since a
-        missed real-money entry can't just be silently dropped.
+        plain submitted=False (slot_denied=False) to keep retrying the
+        same decision on the very next heartbeat instead of waiting for
+        the next session, since a missed real-money entry can't just be
+        silently dropped -- but treats slot_denied=True differently (see
+        CandleStreakStrategy.on_order_result), since indefinitely holding
+        a decision hostage to another bot's cycle is a queue, not a retry.
         """
         return None

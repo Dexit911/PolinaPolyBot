@@ -69,7 +69,9 @@ class _FakeFeed:
     def latest(self) -> tuple[Decimal, int] | None:
         return self._latest
 
-    async def wait_for_price_near(self, target_ms: int, grace_seconds: int):
+    async def wait_for_price_near(
+        self, target_ms: int, grace_seconds: int, early_exit_epsilon_ms: int | None = None
+    ):
         self.wait_calls.append((target_ms, grace_seconds))
         if self._error is not None:
             raise self._error

@@ -237,6 +237,31 @@ def test_unconfirmed_bet_keeps_retrying_into_a_new_session(tmp_path):
     assert retry.order.amount_usd == Decimal("5.00")  # not doubled -- still the same decision
 
 
+def test_slot_denial_abandons_the_decision_instead_of_retrying(tmp_path):
+    """A bet denied the shared trading slot (lost priority arbitration to
+    another bot) never held it in the first place -- unlike a genuine
+    order-submission failure, this must not be retried into a future
+    session against a streak that's no longer there. See bot/session/
+    execute_signal.py's slot_denied=True call and CandleStreakStrategy.
+    on_order_result's docstring."""
+    strategy = make_strategy(tmp_path)
+    history = (Outcome.UP, Outcome.UP, Outcome.UP)
+
+    first = strategy.evaluate(snapshot("s1", history))
+    assert first.order is not None
+    assert strategy.has_open_trade_cycle
+
+    strategy.on_order_result(submitted=False, slot_denied=True)
+
+    assert strategy._pending_direction is None
+    assert not strategy.has_open_trade_cycle
+
+    # No streak in s2 -- must not replay the abandoned UP decision.
+    result = strategy.evaluate(snapshot("s2", (Outcome.UP, Outcome.DOWN, Outcome.UP)))
+    assert result.order is None
+    assert result.reason == "No streak detected"
+
+
 def test_confirmation_anchors_result_check_to_the_session_it_actually_landed_in(tmp_path):
     """A bet decided in s1 but only confirmed once retried in s2 must have
     its result checked against s2's own outcome (the window it actually

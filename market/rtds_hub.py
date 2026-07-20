@@ -71,12 +71,20 @@ class _ClosestTickTracker:
     the next window's background prep), each tracking its own target.
     """
 
-    __slots__ = ("target_ms", "best", "considered_count")
+    __slots__ = ("target_ms", "best", "considered_count", "epsilon_ms", "close_enough")
 
-    def __init__(self, target_ms: int) -> None:
+    def __init__(self, target_ms: int, epsilon_ms: int | None = None) -> None:
         self.target_ms = target_ms
         self.best: tuple[Decimal, int] | None = None
         self.considered_count = 0
+        # When set, close_enough fires as soon as the current best lands
+        # within epsilon_ms of target_ms -- lets wait_for_price_near()
+        # below stop waiting the instant a good-enough tick is in hand,
+        # instead of always sleeping out the full grace_seconds. None (the
+        # default) never fires it, preserving the original always-wait
+        # behavior every existing caller/test relies on.
+        self.epsilon_ms = epsilon_ms
+        self.close_enough = asyncio.Event()
 
     def consider(self, price: Decimal, timestamp_ms: int) -> None:
         self.considered_count += 1
@@ -84,6 +92,12 @@ class _ClosestTickTracker:
             self.best[1] - self.target_ms
         ):
             self.best = (price, timestamp_ms)
+        if (
+            self.epsilon_ms is not None
+            and self.best is not None
+            and abs(self.best[1] - self.target_ms) <= self.epsilon_ms
+        ):
+            self.close_enough.set()
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,7 +184,10 @@ class SymbolFeed:
             watcher(price, timestamp_ms)
 
     async def wait_for_price_near(
-        self, target_ms: int, grace_seconds: int = 3
+        self,
+        target_ms: int,
+        grace_seconds: int = 3,
+        early_exit_epsilon_ms: int | None = None,
     ) -> AnchorCapture:
         """Wait until target_ms + grace_seconds (wall clock), then return
         whichever tick -- buffered before this call started, or observed
@@ -183,10 +200,17 @@ class SymbolFeed:
         started watching), then live ticks are tracked the same way the
         old latest-only implementation did until the grace deadline.
 
+        early_exit_epsilon_ms, when given, lets this return as soon as the
+        closest tick seen so far (buffered or live) lands within that many
+        ms of target_ms, instead of always sleeping out the full
+        grace_seconds -- such a tick is already about as good an anchor as
+        waiting longer could produce. None (the default) preserves the
+        original always-wait-the-full-window behavior.
+
         Raises AnchorUnavailableError if nothing -- buffered or live --
         was ever near target_ms at all.
         """
-        tracker = _ClosestTickTracker(target_ms)
+        tracker = _ClosestTickTracker(target_ms, epsilon_ms=early_exit_epsilon_ms)
         buffer_snapshot = list(self._buffer)
         for price, timestamp_ms in buffer_snapshot:
             tracker.consider(price, timestamp_ms)
@@ -197,8 +221,11 @@ class SymbolFeed:
         try:
             stop_at = (target_ms / 1000) + grace_seconds
             remaining = stop_at - time.time()
-            if remaining > 0:
-                await asyncio.sleep(remaining)
+            if remaining > 0 and not tracker.close_enough.is_set():
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(
+                        tracker.close_enough.wait(), timeout=remaining
+                    )
         finally:
             self._trackers.remove(tracker)
 

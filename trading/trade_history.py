@@ -10,7 +10,7 @@ back over and total up. Neither module reads from or writes to the other.
 
 Persisted as one JSON object per line in a .jsonl file so it survives bot
 restarts and can be read by another process without any shared in-memory
-state -- the same reason bot/logging_setup.py's trade log is a plain file.
+state -- the same reason logging_setup.py's trade log is a plain file.
 """
 
 from __future__ import annotations

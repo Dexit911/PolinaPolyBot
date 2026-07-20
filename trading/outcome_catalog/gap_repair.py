@@ -23,7 +23,7 @@ is tagged OutcomeSource.GAMMA, not RTDS (see OutcomeCatalog.repair_gap).
 
 from __future__ import annotations
 
-from bot.logging_setup import log_outcome_event
+from logging_setup import log_outcome_event
 from configs.market_config import MarketConfig
 from trading.outcome_resolution import resolve_session_outcome
 

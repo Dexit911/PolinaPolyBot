@@ -11,12 +11,12 @@ import logging
 from pathlib import Path
 
 from bot.heartbeat import strategy_live_feeds, strategy_requires_boundary_prep
-from bot.logging_setup import log_trade_event
+from logging_setup import log_trade_event
 from bot.session import initialize_market_state, run_market_session
 from bot.settlement import settle_session
 from configs.market_config import get_market_config
 from configs.timeframe_config import get_timeframe_config
-from market.listeners import ListenerConfig
+from market.listeners import ListenerConfig, RunningListeners, start_market_listeners
 from market.live_feeds import LiveFeed
 from market.price_service import PriceService
 from market.state import LiveMarketState
@@ -106,7 +106,8 @@ async def run_bot_loop(
     # every other data need goes through (see strategies/base.py::
     # BaseStrategy.required_live_feeds). Computed once: it can't change
     # mid-process, since the strategy instance doesn't either.
-    wants_history = LiveFeed.MARKET_HISTORY in strategy_live_feeds(strategy)
+    required_feeds = strategy_live_feeds(strategy)
+    wants_history = LiveFeed.MARKET_HISTORY in required_feeds
 
     # Whether the active strategy needs a real anchor price at a window's
     # own exact start (see market/live_feeds.py::
@@ -123,8 +124,88 @@ async def run_bot_loop(
     # None retry path below, and independent of whichever timeframe this
     # is: it only needs already-closed Gamma slugs, not a live RTDS chain.
     catalog_backfilled = False
+    backfill_task: asyncio.Task[None] | None = None
+
+    async def _run_history_backfill(before_start_ts: int) -> None:
+        """Seed outcome_catalog from Gamma in the background instead of
+        blocking the session about to run on it. Safe because
+        market_history is re-read from the catalog fresh at the top of
+        every run_market_session (bot/session/run.py) -- a session that
+        starts before this finishes just sees an empty/partial history
+        (same as CandleStreak reporting "no streak detected"), and every
+        session after this completes sees the full one. Without this, a
+        cold start (or restart) blocks the *first* session's listeners
+        from starting at all until every Gamma call below returns, which
+        can eat minutes of a 5m window doing nothing.
+        """
+        nonlocal catalog_backfilled
+        try:
+            backfilled_entries = await backfill_outcome_catalog(
+                outcome_catalog, config, before_start_ts=before_start_ts
+            )
+        except Exception:
+            # Let the next window's session-start attempt retry the whole
+            # backfill, same as today's behavior when the blocking call
+            # raised before reaching catalog_backfilled = True.
+            catalog_backfilled = False
+            logger.exception("History backfill failed; will retry next session")
+            return
+
+        recent_backfilled = backfilled_entries[-10:]
+        recent_text = (
+            ", ".join(
+                f"{outcome.value.upper()}[gamma]" for _, outcome in recent_backfilled
+            )
+            if recent_backfilled
+            else "(empty)"
+        )
+        print(
+            f"[{bot_id}] History catalog ready (Gamma backfill complete), "
+            f"last {len(recent_backfilled)}: {recent_text}"
+        )
+
+        if backfilled_entries:
+            save_outcome_catalog_snapshot(
+                outcome_catalog.all_with_start_ts(
+                    most_recent_start_ts=backfilled_entries[-1][0]
+                ),
+                window_seconds=config.window_seconds,
+                path=snapshot_path or DEFAULT_OUTCOME_SNAPSHOT_PATH,
+            )
+
+    async def _prepare_next_session(
+        target_start_ts: int,
+    ) -> tuple[LiveMarketState, RunningListeners | None]:
+        """Prepare the next window's state, then immediately start its
+        listeners against it, both in the background while the current
+        session is still running -- so the order-book poller is already
+        warm (up_best_ask/down_best_ask already populated) by the time
+        run_market_session is actually called for this state, instead of
+        only starting to poll once that call begins. Safe because
+        LiveMarketState.is_finished() only checks market_window_end, and
+        run_order_book_updater's own loop only cares about that -- polling
+        a market before its window officially starts is no different from
+        polling it a moment after.
+        """
+        state = await initialize_market_state(
+            market_key,
+            target_start_ts=target_start_ts,
+            price_service=price_service,
+            outcome_catalog=outcome_catalog if wants_history else None,
+            require_boundary_prep=strategy_needs_prep,
+            snapshot_path=snapshot_path,
+        )
+        listeners = start_market_listeners(
+            state,
+            config,
+            required_feeds,
+            price_service,
+            listener_config,
+        )
+        return state, listeners
 
     live_state: LiveMarketState | None = None
+    pending_listeners: RunningListeners | None = None
     last_risk_block_reason: str | None = None
 
     while True:
@@ -151,7 +232,15 @@ async def run_bot_loop(
                 last_risk_block_reason = risk_check.reason
             # Discard any already-prepared state -- by the time the risk
             # rules allow trading again, that window will be long gone.
+            # Must also stop (not just drop) any listeners already
+            # running for it -- otherwise they'd keep polling in the
+            # background forever, orphaned, and worse, the next live_state
+            # fetched below would be a fresh object these stale listeners
+            # never write into.
             live_state = None
+            if pending_listeners is not None:
+                await pending_listeners.stop()
+                pending_listeners = None
             await asyncio.sleep(retry_seconds)
             continue
         last_risk_block_reason = None
@@ -181,7 +270,15 @@ async def run_bot_loop(
         if wants_history:
             await retry_catalog_gaps(outcome_catalog, config)
 
-        next_state_task: asyncio.Task[LiveMarketState] | None = None
+        next_state_task: (
+            "asyncio.Task[tuple[LiveMarketState, RunningListeners | None]] | None"
+        ) = None
+        # Grabbed once at the top of the iteration -- by the invariant
+        # that live_state and pending_listeners are always reset together
+        # (see every place either is set to None below), this is None
+        # exactly when live_state is also None.
+        listeners_for_this_session = pending_listeners
+        pending_listeners = None
         try:
             if live_state is None:
                 live_state = await initialize_market_state(
@@ -193,59 +290,19 @@ async def run_bot_loop(
                 )
 
                 if wants_history and not catalog_backfilled:
-                    backfilled_entries = await backfill_outcome_catalog(
-                        outcome_catalog,
-                        config,
-                        before_start_ts=live_state.market_window_start,
-                    )
-
-                    # Deliberately just a console line, not a log_outcome_
-                    # event -- capped to the last 10 so it's still useful
-                    # to glance at without dumping the whole backfilled
-                    # list, and never written to logs/outcomes.log (was
-                    # noise nobody wanted to keep, especially with several
-                    # bots each doing their own backfill at startup). A
-                    # person watching the console (or the UI's merged Run
-                    # tab log, which reads this same process's stdout --
-                    # see ui/bot_process.py) still sees it live.
-                    recent_backfilled = backfilled_entries[-10:]
-                    recent_text = (
-                        ", ".join(
-                            f"{outcome.value.upper()}[gamma]"
-                            for _, outcome in recent_backfilled
-                        )
-                        if recent_backfilled
-                        else "(empty)"
-                    )
-                    print(
-                        f"[{bot_id}] History catalog ready (Gamma backfill complete), "
-                        f"last {len(recent_backfilled)}: {recent_text}"
-                    )
-
-                    if backfilled_entries:
-                        # UI-only -- see bot/session/prepare.py's own
-                        # matching call for why this can't just wait for
-                        # the next run_market_session() snapshot write.
-                        save_outcome_catalog_snapshot(
-                            outcome_catalog.all_with_start_ts(
-                                most_recent_start_ts=backfilled_entries[-1][0]
-                            ),
-                            window_seconds=config.window_seconds,
-                            path=snapshot_path or DEFAULT_OUTCOME_SNAPSHOT_PATH,
-                        )
-
+                    # Set eagerly (not after the task finishes) so the next
+                    # loop iteration doesn't fire a second backfill while
+                    # this one's still running -- _run_history_backfill
+                    # resets it back to False itself if the call fails.
                     catalog_backfilled = True
+                    backfill_task = asyncio.create_task(
+                        _run_history_backfill(live_state.market_window_start),
+                        name=f"{market_key} history backfill",
+                    )
 
             if not timeframe.allow_join_active_session or strategy_needs_prep:
                 next_state_task = asyncio.create_task(
-                    initialize_market_state(
-                        market_key,
-                        target_start_ts=live_state.market_window_end,
-                        price_service=price_service,
-                        outcome_catalog=outcome_catalog if wants_history else None,
-                        require_boundary_prep=strategy_needs_prep,
-                        snapshot_path=snapshot_path,
-                    ),
+                    _prepare_next_session(live_state.market_window_end),
                     name=f"{market_key} next-window prep",
                 )
 
@@ -264,6 +321,7 @@ async def run_bot_loop(
                 trading_settings=trading_settings,
                 schedule=schedule,
                 snapshot_path=snapshot_path,
+                listeners=listeners_for_this_session,
             )
 
             await settle_session(
@@ -287,21 +345,48 @@ async def run_bot_loop(
                 await arbiter.release(bot_id)
                 log_trade_event("Trading slot released", event="slot_released")
 
-            live_state = await next_state_task if next_state_task is not None else None
+            if next_state_task is not None:
+                live_state, pending_listeners = await next_state_task
+            else:
+                live_state = None
 
         except asyncio.CancelledError:
-            await _discard(next_state_task)
+            await _discard_next_state(next_state_task)
+            await _discard(backfill_task)
             raise
         except Exception:
             # A network/API problem should not kill the whole bot during testing.
             logger.exception("Market session failed; retrying soon")
-            await _discard(next_state_task)
+            await _discard_next_state(next_state_task)
             live_state = None
+            pending_listeners = None
             await asyncio.sleep(retry_seconds)
 
 
-async def _discard(task: "asyncio.Task[LiveMarketState] | None") -> None:
-    """Cancel a background next-window prep task we're no longer going to use."""
+async def _discard_next_state(
+    task: "asyncio.Task[tuple[LiveMarketState, RunningListeners | None]] | None",
+) -> None:
+    """Cancel a background next-window-prep task we're no longer going to
+    use. It usually finishes within a few seconds while the current
+    session keeps running for minutes, so by the time we decide to
+    discard it, it likely already produced a RunningListeners that's
+    polling in the background against a LiveMarketState nobody will ever
+    hand to run_market_session -- stop that too, or it leaks forever.
+    """
+    if task is None:
+        return
+    if task.done() and not task.cancelled() and task.exception() is None:
+        _, listeners = task.result()
+        if listeners is not None:
+            await listeners.stop()
+        return
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError, Exception):
+        await task
+
+
+async def _discard(task: "asyncio.Task | None") -> None:
+    """Cancel a background task (history backfill) we're no longer going to use."""
     if task is None:
         return
     task.cancel()

@@ -6,7 +6,7 @@ import logging
 
 from auth.clob_client import build_client
 from auth.credentials import load_credentials
-from bot.logging_setup import configure_logging, log_trade_event
+from logging_setup import configure_logging, log_trade_event
 from bot.process_lock import BotAlreadyRunningError, ProcessLock
 from bot.supervisor import run_all_bots
 from configs.market_config import MARKET_CONFIGS
@@ -46,13 +46,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--evaluate-every-seconds",
         type=float,
-        default=4.0,
+        default=0.2,
         help="How often to evaluate the strategy using the latest live state.",
     )
     parser.add_argument(
         "--order-book-poll-seconds",
         type=float,
-        default=1.0,
+        default=0.5,
         help="How often to refresh Up/Down best asks.",
     )
     parser.add_argument(
@@ -78,7 +78,7 @@ def build_executor(*, live: bool) -> TradeExecutor:
     if not live:
         return PaperExecutor()
 
-    credentials = load_credentials(".env")
+    credentials = load_credentials()
     client = build_client(credentials)
     return LiveExecutor(client, DEFAULT_TRADING_SETTINGS.max_live_trade_usd)
 

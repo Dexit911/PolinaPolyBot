@@ -11,7 +11,7 @@ Easy idea:
     scraping the trade log: write a small, separate, structured file
     just for this UI widget to read.
 
-Deliberately separate from logs/outcomes.log (bot/logging_setup.py's
+Deliberately separate from logs/outcomes.log (logging_setup.py's
 log_outcome_event calls): that file's format is unchanged by this and
 stays the human-readable source of truth. This is UI plumbing only --
 raw (end_ts, outcome) pairs, no source tag (the compact strip only shows

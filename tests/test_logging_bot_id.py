@@ -1,4 +1,4 @@
-"""bot/logging_setup.py: per-bot identity on log records via CURRENT_BOT_ID.
+"""logging_setup.py: per-bot identity on log records via CURRENT_BOT_ID.
 
 Doesn't use pytest-asyncio (not installed) -- async bodies run through a
 local asyncio.run wrapper, same pattern as tests/test_outcome_backfill.py.
@@ -15,7 +15,7 @@ import asyncio
 import functools
 import logging
 
-from bot.logging_setup import (
+from logging_setup import (
     CURRENT_BOT_ID,
     TRADE_LOGGER_NAME,
     _BotIdFilter,

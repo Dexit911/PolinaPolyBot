@@ -6,7 +6,7 @@ a real order or gets skipped for this window.
 from decimal import Decimal
 
 from bot.heartbeat import HeartbeatResult
-from bot.logging_setup import log_trade_event
+from logging_setup import log_trade_event
 from market.state import LiveMarketState, MarketSnapshot
 from strategies.base import BaseStrategy
 from strategies.types import Outcome
@@ -126,7 +126,7 @@ async def execute_trade_signal(
             event="slot_blocked",
             reason=claim.reason,
         )
-        strategy.on_order_result(submitted=False)
+        strategy.on_order_result(submitted=False, slot_denied=True)
         return
 
     if claim.reason == "granted":

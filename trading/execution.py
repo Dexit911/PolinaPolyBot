@@ -16,7 +16,7 @@ from typing import Any, Protocol
 from py_clob_client_v2 import AssetType, BalanceAllowanceParams, ClobClient, MarketOrderArgs, OrderType
 from py_clob_client_v2.exceptions import PolyApiException, PolyException
 
-from bot.logging_setup import log_trade_event
+from logging_setup import log_trade_event
 from strategies.result import OrderIntent
 
 

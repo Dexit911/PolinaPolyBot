@@ -3,7 +3,7 @@
 LogHub can only ever infer "who holds the slot" / "who's waiting" from
 already-formatted stdout text (see its module docstring) -- these tests
 feed realistic pre-formatted lines straight into a real BotProcess's
-output_queue, the same shape bot/logging_setup.py's formatter actually
+output_queue, the same shape logging_setup.py's formatter actually
 produces, rather than mocking LogHub's internals.
 """
 

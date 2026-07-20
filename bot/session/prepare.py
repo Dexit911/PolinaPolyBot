@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 
 import aiohttp
 
-from bot.logging_setup import log_outcome_event, log_trade_event
+from logging_setup import log_outcome_event, log_trade_event
 from bot.windows import next_or_current_window_start, prepare_time_for_start, seconds_until
 from configs.market_config import DEFAULT_MARKET_KEY, MarketConfig, get_market_config
 from configs.timeframe_config import get_timeframe_config
@@ -84,8 +84,9 @@ async def initialize_market_state(
     connector = aiohttp.TCPConnector(limit=10, ttl_dns_cache=300)
 
     price_to_beat: Decimal | None = None
+    needs_boundary_prep = not timeframe.allow_join_active_session or require_boundary_prep
 
-    if not timeframe.allow_join_active_session or require_boundary_prep:
+    if needs_boundary_prep:
         if target_start_ts is None:
             target_start_ts = next_or_current_window_start(
                 int(time.time()), config.window_seconds
@@ -101,18 +102,38 @@ async def initialize_market_state(
             target_start_ts=target_start_ts,
             wait_seconds=wait_seconds,
         )
-        await asyncio.sleep(wait_seconds)
 
-        price_to_beat, anchor_ts = await price_service.get_anchor_price(
-            config,
-            target_start_ts,
-        )
-        log_trade_event(
-            f"Anchor price captured: {price_to_beat} at {anchor_ts}",
-            event="anchor_captured",
-            price=str(price_to_beat),
-            timestamp_ms=anchor_ts,
-        )
+        async def _wait_and_capture_anchor() -> tuple[Decimal, int]:
+            await asyncio.sleep(wait_seconds)
+            price, anchor_ts = await price_service.get_anchor_price(
+                config,
+                target_start_ts,
+            )
+            log_trade_event(
+                f"Anchor price captured: {price} at {anchor_ts}",
+                event="anchor_captured",
+                price=str(price),
+                timestamp_ms=anchor_ts,
+            )
+            return price, anchor_ts
+
+        async def _resolve_market() -> tuple[dict, int, object]:
+            # Independent of the anchor price -- only needs
+            # target_start_ts, which is already resolved above -- so this
+            # runs concurrently with the RTDS wait instead of only
+            # starting once it's done.
+            async with aiohttp.ClientSession(
+                timeout=REQUEST_TIMEOUT,
+                connector=connector,
+            ) as session:
+                return await get_market_for_start(session, config, target_start_ts)
+
+        (
+            (price_to_beat, anchor_ts),
+            (market_data, market_start_ts, _server_time),
+        ) = await asyncio.gather(_wait_and_capture_anchor(), _resolve_market())
+
+        tokens, _gamma_prices = get_outcome_tokens(market_data)
 
         if outcome_catalog is not None:
             resolved_entries = outcome_catalog.record_anchor_price(
@@ -144,26 +165,25 @@ async def initialize_market_state(
                     window_seconds=config.window_seconds,
                     path=snapshot_path or DEFAULT_OUTCOME_SNAPSHOT_PATH,
                 )
+    else:
+        async with aiohttp.ClientSession(
+            timeout=REQUEST_TIMEOUT,
+            connector=connector,
+        ) as session:
+            if target_start_ts is None:
+                market_data, market_start_ts, _server_time = await find_current_market(
+                    session,
+                    config,
+                )
+            else:
+                market_data, market_start_ts, _server_time = await get_market_for_start(
+                    session,
+                    config,
+                    target_start_ts,
+                )
 
-    async with aiohttp.ClientSession(
-        timeout=REQUEST_TIMEOUT,
-        connector=connector,
-    ) as session:
-        if target_start_ts is None:
-            market_data, market_start_ts, _server_time = await find_current_market(
-                session,
-                config,
-            )
-        else:
-            market_data, market_start_ts, _server_time = await get_market_for_start(
-                session,
-                config,
-                target_start_ts,
-            )
+            tokens, _gamma_prices = get_outcome_tokens(market_data)
 
-        tokens, _gamma_prices = get_outcome_tokens(market_data)
-
-        if price_to_beat is None:
             ptb = await get_price_to_beat(session, market_start_ts, config)
             price_to_beat = to_decimal(ptb["price_to_beat"], "price_to_beat")
 

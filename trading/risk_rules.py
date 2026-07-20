@@ -25,7 +25,7 @@ after a session ends; it's what check_loss_limit() reads from next time.
 from dataclasses import dataclass
 from decimal import Decimal
 
-from bot.logging_setup import log_trade_event
+from logging_setup import log_trade_event
 from strategies.types import Outcome
 from trading.risk_state import RiskState
 from trading.session_state import SessionState

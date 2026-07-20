@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import asyncio
 
-from bot.logging_setup import log_outcome_event
+from logging_setup import log_outcome_event
 from configs.market_config import MarketConfig
 from strategies.types import Outcome
 from trading.outcome_resolution import resolve_session_outcome

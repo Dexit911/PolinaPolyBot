@@ -52,7 +52,7 @@ class CredentialsTab(ttk.Frame):
 
     def refresh_status(self) -> None:
         try:
-            creds = load_credentials(".env")
+            creds = load_credentials()
         except FileNotFoundError:
             self._status_var.set(t("No credentials saved yet."))
             return
@@ -110,7 +110,7 @@ class CredentialsTab(ttk.Frame):
             api_secret=api_creds.api_secret,
             api_passphrase=api_creds.api_passphrase,
         )
-        save_credentials(credentials, ".env")
+        save_credentials(credentials)
         self._private_key_entry.delete(0, "end")
         self._status_var.set(t("Credentials saved to .env."))
         self.refresh_status()
