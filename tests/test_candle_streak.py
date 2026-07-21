@@ -262,6 +262,30 @@ def test_slot_denial_abandons_the_decision_instead_of_retrying(tmp_path):
     assert result.reason == "No streak detected"
 
 
+def test_slot_denial_retries_within_the_same_session_once_freed(tmp_path):
+    """A denial doesn't just clear pending_direction -- it must also clear
+    _last_evaluated_slug, or the same-session dedup (see
+    test_same_session_reevaluation_does_not_place_a_second_bet) wrongly
+    swallows every retry for the rest of this window. The other bot
+    holding the slot can release it seconds later, still inside this same
+    session -- see trading/funds::TradingSlotArbiter's no-preemption
+    rule and bot/runner.py's release-on-cycle-end."""
+    strategy = make_strategy(tmp_path)
+    history = (Outcome.UP, Outcome.UP, Outcome.UP)
+
+    first = strategy.evaluate(snapshot("s1", history))
+    assert first.order is not None
+
+    strategy.on_order_result(submitted=False, slot_denied=True)
+
+    # Same market_slug, same streak -- must re-detect it and try again,
+    # not report "Already acted this session".
+    retry = strategy.evaluate(snapshot("s1", history))
+    assert retry.order is not None
+    assert retry.order.outcome == first.order.outcome
+    assert retry.order.amount_usd == first.order.amount_usd
+
+
 def test_confirmation_anchors_result_check_to_the_session_it_actually_landed_in(tmp_path):
     """A bet decided in s1 but only confirmed once retried in s2 must have
     its result checked against s2's own outcome (the window it actually
