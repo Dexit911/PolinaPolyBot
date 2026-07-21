@@ -537,14 +537,7 @@ class CandleStreakStrategy(BaseStrategy):
         decision against whatever session happens to be active whenever
         the slot eventually frees up -- a bet only ever goes out because
         the strategy evaluated a real streak, never merely because it
-        finally became this bot's turn. _last_evaluated_slug must be
-        cleared too, not just the pending_* fields: _check_for_streak()
-        stamps it before a bet is even placed (so a *confirmed* bet is
-        only evaluated once per session), and a denied claim never
-        actually held the slot -- leaving it set would make the very
-        next heartbeat's "already acted this session" dedup wrongly
-        swallow every retry for the rest of this window, even once the
-        slot frees up.
+        finally became this bot's turn.
 
         Plain submitted=False (slot_denied=False) intentionally changes
         nothing: pending_direction/pending_bet_amount/doublings_so_far
@@ -564,7 +557,6 @@ class CandleStreakStrategy(BaseStrategy):
         """
         if slot_denied:
             self._reset_to_idle()
-            self._last_evaluated_slug = None
             self._persist()
             return
         if not submitted:
