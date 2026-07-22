@@ -7,13 +7,6 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-# Project root (the directory containing main.py/ui_main.py), not whatever
-# the process's current working directory happens to be -- so .env always
-# lands next to the app regardless of where it was launched from (an IDE
-# run configuration, a shortcut, etc. can all set a different cwd).
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_ENV_PATH = PROJECT_ROOT / ".env"
-
 
 @dataclass(frozen=True, slots=True)
 class ClientCredentials:
@@ -26,7 +19,7 @@ class ClientCredentials:
 
 def save_credentials(
     credentials: ClientCredentials,
-    env_path: str | Path = DEFAULT_ENV_PATH,
+    env_path: str | Path = ".env",
 ) -> Path:
     path = Path(env_path)
 
@@ -51,7 +44,7 @@ def save_credentials(
     return path.resolve()
 
 
-def load_credentials(env_path: str | Path = DEFAULT_ENV_PATH) -> ClientCredentials:
+def load_credentials(env_path: str | Path = ".env") -> ClientCredentials:
     path = Path(env_path)
 
     if not path.exists():

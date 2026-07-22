@@ -91,7 +91,7 @@ not coordinated across process boundaries.
   BaseStrategy.has_open_trade_cycle`, default `False`; `CandleStreakStrategy` overrides it to stay `True`
   through an open martingale recovery, since interrupting one mid-cycle would lock in its losses).
   `bank.py::PortfolioBank` is the shared, simulated bankroll every bot's bet sizing draws from.
-- **`logging_setup.py::CURRENT_BOT_ID`** (a `ContextVar`, set once per bot task by the supervisor) is
+- **`bot/logging_setup.py::CURRENT_BOT_ID`** (a `ContextVar`, set once per bot task by the supervisor) is
   how every log line gets attributed to the right bot without threading a logger/id through every call
   site — asyncio copies context into `create_task`/`to_thread`, so a bot's own background prep task and
   threaded executor calls inherit it automatically. Log files stay shared (`logs/trades.log` etc.); every
@@ -206,7 +206,7 @@ queue themselves (only one reader can ever drain a `queue.Queue`).
 
 ### Logging: three logger trees, tagged per bot
 
-See `logging_setup.py` docstring for the full event schema. Summary:
+See `bot/logging_setup.py` docstring for the full event schema. Summary:
 - **Trade log** (parent name `"trade"`, per-bot child `"trade.<bot_id>"`) — curated events a person
   watching the bot cares about (session start, heartbeat status, trade execution, `slot_blocked`). `logs/
   trades.log` + console, INFO+. Every call goes through `log_trade_event()`, which attaches structured
@@ -217,7 +217,7 @@ See `logging_setup.py` docstring for the full event schema. Summary:
 - **Diagnostics log** (parent `"diagnostics"`) — observational only, never read by trading logic (e.g.
   `bot/diagnostics.py` tracking price movement after entry for future stop-loss design). File only.
 
-Every handler carries a filter that stamps `record.bot_id` from `logging_setup.py::CURRENT_BOT_ID`
+Every handler carries a filter that stamps `record.bot_id` from `bot/logging_setup.py::CURRENT_BOT_ID`
 (`"-"` when unset) and the shared format prints it as a `[bot_id]` tag — one merged chronological file per
 tree, filterable per bot by that tag (`ui/log_hub.py::extract_bot_id`). UI-facing strings go through
 `ui/i18n.py`/`ui/log_translate.py` for Russian translation of trade-log lines (the `[bot_id]` tag is
@@ -228,9 +228,8 @@ preserved through the standard-prefix match, never translated).
 | Package | Owns |
 |---|---|
 | `auth/` | Wallet setup, `.env` credential storage, building the Polymarket `ClobClient` |
-| `logging_setup.py` | Top-level (not inside `bot/`) so both `bot/` and `trading/` can depend on it without a layering inversion — the three logger trees, per-bot `CURRENT_BOT_ID` tagging |
 | `configs/` | Static config: markets, timeframe windows, default strategy/risk/trading settings, and the multi-bot manifest (`instances.py`, UI-generated) |
-| `bot/` | Orchestration: multi-bot supervisor, per-bot always-on loop (`runner.py`), one market session (`session/`), post-session settlement (`settlement.py`), heartbeat evaluation, process lock |
+| `bot/` | Orchestration: multi-bot supervisor, per-bot always-on loop (`runner.py`), one market session (`session/`), post-session settlement (`settlement.py`), heartbeat evaluation, logging, process lock |
 | `market/` | Live market data: Gamma slug/token lookup, CLOB order books, Chainlink/RTDS price feed (`rtds.py`/`rtds_hub.py`/`price_service.py`), listeners |
 | `strategies/` | Trading logic — turns a `MarketSnapshot` into a `StrategyResult` (trade or not) |
 | `trading/` | Turns a trade signal into an order: session/risk gating, execution, shared-wallet coordination (`funds/`), the multi-bot manifest shape (`instances.py`), and `outcome_catalog/` (self-computed history) |

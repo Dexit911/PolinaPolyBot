@@ -15,7 +15,7 @@ import asyncio
 import functools
 import logging
 
-from logging_setup import (
+from bot.logging_setup import (
     CURRENT_BOT_ID,
     TRADE_LOGGER_NAME,
     _BotIdFilter,

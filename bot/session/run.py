@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 
 from bot.diagnostics import record_post_entry_tick
 from bot.heartbeat import HeartbeatStatus, run_heartbeat_once, strategy_live_feeds
-from logging_setup import log_trade_event
+from bot.logging_setup import log_trade_event
 from bot.session.execute_signal import execute_trade_signal
 from bot.session.formatting import format_heartbeat_result
 from configs.market_config import get_market_config
@@ -31,7 +31,7 @@ from configs.schedule_config import DEFAULT_SCHEDULE_CONFIG
 from configs.timeframe_config import get_timeframe_config
 from configs.trading_config import DEFAULT_TRADING_SETTINGS
 from market.api import et_iso_from_seconds
-from market.listeners import ListenerConfig, RunningListeners, start_market_listeners
+from market.listeners import ListenerConfig, start_market_listeners
 from market.live_feeds import LiveFeed
 from market.state import LiveMarketState
 from strategies.base import BaseStrategy
@@ -67,7 +67,6 @@ async def run_market_session(
     trading_settings: TradingSettings | None = None,
     schedule: ScheduleConfig | None = None,
     snapshot_path: Path | None = None,
-    listeners: RunningListeners | None = None,
 ) -> SessionState:
     """Run one market window, using an already-prepared state, until it ends.
 
@@ -88,14 +87,6 @@ async def run_market_session(
     the shared snapshot file) -- a multi-bot caller (bot/runner.py, from
     its own BotInstance) passes its own per-bot values instead.
 
-    listeners lets the caller pass in a RunningListeners already started
-    against this exact live_state -- bot/runner.py starts one as soon as
-    the background next-window prep task resolves live_state's tokens,
-    instead of waiting for this function to be called for it, so the
-    order-book poller is already warm (up_best_ask/down_best_ask already
-    populated) by the time the heartbeat loop below starts reading them.
-    None (the default) preserves today's behavior of starting fresh here.
-
     Returns the session's final SessionState so the caller can see what (if
     anything) got traded -- e.g. bot/settlement.py uses session_state.entry
     to resolve win/loss for the risk circuit breaker (trading/risk_rules.py).
@@ -111,78 +102,72 @@ async def run_market_session(
     schedule = schedule or DEFAULT_SCHEDULE_CONFIG
     snapshot_path = snapshot_path or DEFAULT_OUTCOME_SNAPSHOT_PATH
 
-    # Start background listeners for the live feeds this strategy needs --
-    # unless the caller already started them early against this same
-    # live_state (see the listeners param above). Done before any of the
-    # code below that could raise, and wrapped in the try/finally right
-    # after, so listeners already running by the time this function was
-    # called can never leak regardless of where this function exits.
-    if listeners is None:
-        listeners = start_market_listeners(
-            live_state,
-            config,
-            required_feeds,
-            price_service,
-            listener_config,
+    # The window immediately before this new session -- the most recent
+    # one that could possibly have been recorded by now.
+    most_recent_start_ts = live_state.market_window_start - config.window_seconds
+    history_entries = outcome_catalog.recent_with_start_ts(
+        strategy.required_history_depth, most_recent_start_ts=most_recent_start_ts
+    )
+    live_state.update_market_history(tuple(outcome for _, outcome in history_entries))
+
+    # Only for strategies that actually declared they want this -- printing
+    # a catalog snapshot for one that never reads market_history at all
+    # (e.g. Polina) would just be noise about a list nobody's using.
+    if LiveFeed.MARKET_HISTORY in required_feeds:
+        catalog_entries = outcome_catalog.all_with_start_ts(
+            most_recent_start_ts=most_recent_start_ts
         )
+        # Console-only (print, not log_outcome_event) and capped to the
+        # last 10 -- a person watching wants a glance at the history the
+        # catalog is currently holding, not the whole list dumped into
+        # logs/outcomes.log every session, for every bot.
+        recent_entries = catalog_entries[-10:]
+        catalog_text = (
+            ", ".join(
+                f"{outcome.value.upper()}[{source.value}]: "
+                f"{et_iso_from_seconds(start_ts + config.window_seconds)}"
+                for start_ts, outcome, source in recent_entries
+            )
+            if recent_entries
+            else "(empty)"
+        )
+        print(
+            f"[{bot_id}] Catalog going into {live_state.market_slug}, "
+            f"last {len(recent_entries)}: {catalog_text}"
+        )
+
+        # UI-only -- see trading/outcome_catalog/ui_snapshot.py for why
+        # this needs its own file rather than the Run tab parsing console
+        # output; unrelated to the print above, keeps the full list for
+        # the Run tab's outcome strip regardless of the console's cap.
+        save_outcome_catalog_snapshot(
+            catalog_entries, window_seconds=config.window_seconds, path=snapshot_path
+        )
+
+    session_state = SessionState(market_slug=live_state.market_slug)
+
+    log_trade_event(
+        "Started market session "
+        f"{live_state.market_slug} "
+        f"({live_state.market_window_start} -> {live_state.market_window_end}) "
+        f"timeframe={timeframe.key}",
+        event="session_start",
+        market_slug=live_state.market_slug,
+        window_start=live_state.market_window_start,
+        window_end=live_state.market_window_end,
+        timeframe=timeframe.key,
+    )
+
+    # 3. Start background listeners for the live feeds this strategy needs.
+    listeners = start_market_listeners(
+        live_state,
+        config,
+        required_feeds,
+        price_service,
+        listener_config,
+    )
 
     try:
-        # The window immediately before this new session -- the most recent
-        # one that could possibly have been recorded by now.
-        most_recent_start_ts = live_state.market_window_start - config.window_seconds
-        history_entries = outcome_catalog.recent_with_start_ts(
-            strategy.required_history_depth, most_recent_start_ts=most_recent_start_ts
-        )
-        live_state.update_market_history(tuple(outcome for _, outcome in history_entries))
-
-        # Only for strategies that actually declared they want this -- printing
-        # a catalog snapshot for one that never reads market_history at all
-        # (e.g. Polina) would just be noise about a list nobody's using.
-        if LiveFeed.MARKET_HISTORY in required_feeds:
-            catalog_entries = outcome_catalog.all_with_start_ts(
-                most_recent_start_ts=most_recent_start_ts
-            )
-            # Console-only (print, not log_outcome_event) and capped to the
-            # last 10 -- a person watching wants a glance at the history the
-            # catalog is currently holding, not the whole list dumped into
-            # logs/outcomes.log every session, for every bot.
-            recent_entries = catalog_entries[-10:]
-            catalog_text = (
-                ", ".join(
-                    f"{outcome.value.upper()}[{source.value}]: "
-                    f"{et_iso_from_seconds(start_ts + config.window_seconds)}"
-                    for start_ts, outcome, source in recent_entries
-                )
-                if recent_entries
-                else "(empty)"
-            )
-            print(
-                f"[{bot_id}] Catalog going into {live_state.market_slug}, "
-                f"last {len(recent_entries)}: {catalog_text}"
-            )
-
-            # UI-only -- see trading/outcome_catalog/ui_snapshot.py for why
-            # this needs its own file rather than the Run tab parsing console
-            # output; unrelated to the print above, keeps the full list for
-            # the Run tab's outcome strip regardless of the console's cap.
-            save_outcome_catalog_snapshot(
-                catalog_entries, window_seconds=config.window_seconds, path=snapshot_path
-            )
-
-        session_state = SessionState(market_slug=live_state.market_slug)
-
-        log_trade_event(
-            "Started market session "
-            f"{live_state.market_slug} "
-            f"({live_state.market_window_start} -> {live_state.market_window_end}) "
-            f"timeframe={timeframe.key}",
-            event="session_start",
-            market_slug=live_state.market_slug,
-            window_start=live_state.market_window_start,
-            window_end=live_state.market_window_end,
-            timeframe=timeframe.key,
-        )
-
         missing_data_reported = False
         last_session_block_reason: str | None = None
         # (status, reason) of the last heartbeat actually logged -- a

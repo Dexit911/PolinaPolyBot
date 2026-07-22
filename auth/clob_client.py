@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-from pathlib import Path
-
 from py_clob_client_v2 import ApiCreds, ClobClient
 
-from auth.credentials import DEFAULT_ENV_PATH, ClientCredentials, load_credentials
+from auth.credentials import ClientCredentials, load_credentials
 
 
 HOST = "https://clob.polymarket.com"
@@ -45,7 +43,7 @@ def build_client(
 
 
 def load_client(
-    env_path: str | Path = DEFAULT_ENV_PATH,
+    env_path: str = ".env",
 ) -> ClobClient:
     credentials = load_credentials(env_path)
     return build_client(credentials)

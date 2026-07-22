@@ -1,7 +1,7 @@
 """Best-effort Russian translation of the bot subprocess's log output.
 
 This is a pure text transformation applied to lines already printed by the
-subprocess (see ui/bot_process.py) -- it never touches logging_setup.py
+subprocess (see ui/bot_process.py) -- it never touches bot/logging_setup.py
 or any of the log_trade_event()/logger.*() call sites that generate the
 original English text. It works by pattern-matching the small, known set
 of message shapes those call sites produce (enumerated by reading every
@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import re
 
-# The optional \[\S+\] token is the [bot_id] tag logging_setup.py's
+# The optional \[\S+\] token is the [bot_id] tag bot/logging_setup.py's
 # format inserts between the level and the logger name -- kept inside the
 # preserved prefix so translation never has to see or re-attach it.
 _PREFIX = re.compile(

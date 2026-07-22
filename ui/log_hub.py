@@ -13,7 +13,7 @@ Easy idea:
 
 A subscriber gets every new line, unfiltered -- it's each subscriber's
 own job to filter for the bot it cares about (see extract_bot_id() below,
-matching the `[bot_id]` tag logging_setup.py's format inserts).
+matching the `[bot_id]` tag bot/logging_setup.py's format inserts).
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ from ui.bot_process import BotProcess
 
 _MAX_HISTORY_LINES = 5000
 
-# Matches the "[bot_id]" tag logging_setup.py's _LOG_FORMAT inserts
+# Matches the "[bot_id]" tag bot/logging_setup.py's _LOG_FORMAT inserts
 # between the level and the logger name, e.g.:
 #   2026-07-13 10:00:00,123 INFO     [btc-5m] trade.btc-5m: ...
 _BOT_ID_TAG = re.compile(r"^\S+ \S+ \S+\s+\[(?P<bot_id>\S+)\]")
@@ -57,7 +57,7 @@ class LogHub:
     it right now" and "who's recently been blocked" can only ever be
     inferred from the slot_claimed/slot_released/slot_blocked lines
     bot/session/execute_signal.py, bot/runner.py, and bot/supervisor.py
-    already log (see logging_setup.py's event schema) -- see
+    already log (see bot/logging_setup.py's event schema) -- see
     slot_status().
     """
 

@@ -71,13 +71,6 @@ logger = logging.getLogger(__name__)
 # strategy or trading/outcome_catalog as if it were precise.
 DEFAULT_MAX_ANCHOR_DISTANCE_MS = 3000
 
-# How close (in ms) a tick has to land to target_start_ts before
-# get_anchor_price() stops waiting out the rest of grace_seconds and
-# returns it immediately. Chosen well inside grace_seconds itself so it
-# only ever shortens the wait, never lengthens it -- see
-# market/rtds_hub.py::SymbolFeed.wait_for_price_near.
-DEFAULT_EARLY_EXIT_EPSILON_MS = 250
-
 
 class UnsafeAnchorError(RuntimeError):
     """Raised when a tick was found but landed farther than
@@ -93,7 +86,7 @@ def _now_ms() -> int:
 def _log_anchor_event(level: int, event: str, **fields: object) -> None:
     """One structured debug-log line per anchor-capture milestone. bot_id
     is not included as an explicit field here -- every handler already
-    stamps record.bot_id from logging_setup.py::CURRENT_BOT_ID (a
+    stamps record.bot_id from bot/logging_setup.py::CURRENT_BOT_ID (a
     ContextVar asyncio propagates into this call automatically) and prints
     it as a [bot_id] tag, so it's already visible on this line without
     market/ needing to import anything from bot/.
@@ -132,7 +125,6 @@ class PriceService:
         target_start_ts: int,
         grace_seconds: int = 3,
         max_anchor_distance_ms: int = DEFAULT_MAX_ANCHOR_DISTANCE_MS,
-        early_exit_epsilon_ms: int | None = DEFAULT_EARLY_EXIT_EPSILON_MS,
     ) -> tuple[Decimal, int]:
         """The anchor price for one window boundary -- replaces the direct
         get_price_to_beat_from_rtds() call bot/session/prepare.py used to
@@ -155,7 +147,7 @@ class PriceService:
             try:
                 price, anchor_ts = await self._get_anchor_price_inner(
                     feed, config, target_start_ts, target_ms, grace_seconds,
-                    max_anchor_distance_ms, early_exit_epsilon_ms,
+                    max_anchor_distance_ms,
                 )
             except Exception as exc:
                 _log_anchor_event(
@@ -182,12 +174,9 @@ class PriceService:
         target_ms: int,
         grace_seconds: int,
         max_anchor_distance_ms: int,
-        early_exit_epsilon_ms: int | None = None,
     ) -> tuple[Decimal, int]:
         try:
-            capture = await feed.wait_for_price_near(
-                target_ms, grace_seconds, early_exit_epsilon_ms=early_exit_epsilon_ms
-            )
+            capture = await feed.wait_for_price_near(target_ms, grace_seconds)
         except AnchorUnavailableError:
             logger.warning(
                 "PriceService: hub produced no anchor price for %s at %s; "

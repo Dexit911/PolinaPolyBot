@@ -5,7 +5,7 @@ from bot.heartbeat import HeartbeatResult
 
 def format_heartbeat_result(result: HeartbeatResult) -> str:
     # No manual timestamp here -- log_trade_event() logs through the
-    # standard `logging` module, whose formatter (logging_setup.py)
+    # standard `logging` module, whose formatter (bot/logging_setup.py)
     # already prepends %(asctime)s to every line; embedding a second one
     # here just printed the time twice on every heartbeat.
     message = f"{result.status.value}: {result.reason}"

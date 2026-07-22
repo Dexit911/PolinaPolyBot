@@ -178,7 +178,7 @@ class RunTab(ttk.Frame):
 
         if self._live_var.get():
             try:
-                load_credentials()
+                load_credentials(".env")
             except (FileNotFoundError, ValueError) as exc:
                 messagebox.showerror(
                     t("Missing credentials"),

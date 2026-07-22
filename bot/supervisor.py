@@ -39,7 +39,7 @@ import contextlib
 import logging
 from collections.abc import Sequence
 
-from logging_setup import CURRENT_BOT_ID, log_trade_event
+from bot.logging_setup import CURRENT_BOT_ID, log_trade_event
 from bot.runner import run_bot_loop
 from configs.market_config import MARKET_CONFIGS, get_market_config
 from market.listeners import ListenerConfig
@@ -167,7 +167,7 @@ async def _run_one_bot(
     # line this bot's run_bot_loop() (and anything it awaits: its own
     # background prep task via create_task, its executor calls via
     # to_thread) produces from here on is tagged with this id, with no
-    # parameter threading (see logging_setup.py's module docstring).
+    # parameter threading (see bot/logging_setup.py's module docstring).
     CURRENT_BOT_ID.set(instance.bot_id)
 
     if index > 0:

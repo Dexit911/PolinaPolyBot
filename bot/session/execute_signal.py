@@ -6,7 +6,7 @@ a real order or gets skipped for this window.
 from decimal import Decimal
 
 from bot.heartbeat import HeartbeatResult
-from logging_setup import log_trade_event
+from bot.logging_setup import log_trade_event
 from market.state import LiveMarketState, MarketSnapshot
 from strategies.base import BaseStrategy
 from strategies.types import Outcome

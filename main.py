@@ -6,7 +6,7 @@ import logging
 
 from auth.clob_client import build_client
 from auth.credentials import load_credentials
-from logging_setup import configure_logging, log_trade_event
+from bot.logging_setup import configure_logging, log_trade_event
 from bot.process_lock import BotAlreadyRunningError, ProcessLock
 from bot.supervisor import run_all_bots
 from configs.market_config import MARKET_CONFIGS
@@ -78,7 +78,7 @@ def build_executor(*, live: bool) -> TradeExecutor:
     if not live:
         return PaperExecutor()
 
-    credentials = load_credentials()
+    credentials = load_credentials(".env")
     client = build_client(credentials)
     return LiveExecutor(client, DEFAULT_TRADING_SETTINGS.max_live_trade_usd)
 

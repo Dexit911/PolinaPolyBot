@@ -11,7 +11,7 @@ import time
 import uuid
 from decimal import Decimal
 
-from logging_setup import log_trade_event
+from bot.logging_setup import log_trade_event
 from strategies.base import BaseStrategy
 from strategies.types import Outcome
 from trading.funds import PortfolioBank

@@ -11,12 +11,12 @@ import logging
 from pathlib import Path
 
 from bot.heartbeat import strategy_live_feeds, strategy_requires_boundary_prep
-from logging_setup import log_trade_event
+from bot.logging_setup import log_trade_event
 from bot.session import initialize_market_state, run_market_session
 from bot.settlement import settle_session
 from configs.market_config import get_market_config
 from configs.timeframe_config import get_timeframe_config
-from market.listeners import ListenerConfig, RunningListeners, start_market_listeners
+from market.listeners import ListenerConfig
 from market.live_feeds import LiveFeed
 from market.price_service import PriceService
 from market.state import LiveMarketState
@@ -106,8 +106,7 @@ async def run_bot_loop(
     # every other data need goes through (see strategies/base.py::
     # BaseStrategy.required_live_feeds). Computed once: it can't change
     # mid-process, since the strategy instance doesn't either.
-    required_feeds = strategy_live_feeds(strategy)
-    wants_history = LiveFeed.MARKET_HISTORY in required_feeds
+    wants_history = LiveFeed.MARKET_HISTORY in strategy_live_feeds(strategy)
 
     # Whether the active strategy needs a real anchor price at a window's
     # own exact start (see market/live_feeds.py::
@@ -173,39 +172,7 @@ async def run_bot_loop(
                 path=snapshot_path or DEFAULT_OUTCOME_SNAPSHOT_PATH,
             )
 
-    async def _prepare_next_session(
-        target_start_ts: int,
-    ) -> tuple[LiveMarketState, RunningListeners | None]:
-        """Prepare the next window's state, then immediately start its
-        listeners against it, both in the background while the current
-        session is still running -- so the order-book poller is already
-        warm (up_best_ask/down_best_ask already populated) by the time
-        run_market_session is actually called for this state, instead of
-        only starting to poll once that call begins. Safe because
-        LiveMarketState.is_finished() only checks market_window_end, and
-        run_order_book_updater's own loop only cares about that -- polling
-        a market before its window officially starts is no different from
-        polling it a moment after.
-        """
-        state = await initialize_market_state(
-            market_key,
-            target_start_ts=target_start_ts,
-            price_service=price_service,
-            outcome_catalog=outcome_catalog if wants_history else None,
-            require_boundary_prep=strategy_needs_prep,
-            snapshot_path=snapshot_path,
-        )
-        listeners = start_market_listeners(
-            state,
-            config,
-            required_feeds,
-            price_service,
-            listener_config,
-        )
-        return state, listeners
-
     live_state: LiveMarketState | None = None
-    pending_listeners: RunningListeners | None = None
     last_risk_block_reason: str | None = None
 
     while True:
@@ -232,15 +199,7 @@ async def run_bot_loop(
                 last_risk_block_reason = risk_check.reason
             # Discard any already-prepared state -- by the time the risk
             # rules allow trading again, that window will be long gone.
-            # Must also stop (not just drop) any listeners already
-            # running for it -- otherwise they'd keep polling in the
-            # background forever, orphaned, and worse, the next live_state
-            # fetched below would be a fresh object these stale listeners
-            # never write into.
             live_state = None
-            if pending_listeners is not None:
-                await pending_listeners.stop()
-                pending_listeners = None
             await asyncio.sleep(retry_seconds)
             continue
         last_risk_block_reason = None
@@ -270,15 +229,7 @@ async def run_bot_loop(
         if wants_history:
             await retry_catalog_gaps(outcome_catalog, config)
 
-        next_state_task: (
-            "asyncio.Task[tuple[LiveMarketState, RunningListeners | None]] | None"
-        ) = None
-        # Grabbed once at the top of the iteration -- by the invariant
-        # that live_state and pending_listeners are always reset together
-        # (see every place either is set to None below), this is None
-        # exactly when live_state is also None.
-        listeners_for_this_session = pending_listeners
-        pending_listeners = None
+        next_state_task: asyncio.Task[LiveMarketState] | None = None
         try:
             if live_state is None:
                 live_state = await initialize_market_state(
@@ -302,7 +253,14 @@ async def run_bot_loop(
 
             if not timeframe.allow_join_active_session or strategy_needs_prep:
                 next_state_task = asyncio.create_task(
-                    _prepare_next_session(live_state.market_window_end),
+                    initialize_market_state(
+                        market_key,
+                        target_start_ts=live_state.market_window_end,
+                        price_service=price_service,
+                        outcome_catalog=outcome_catalog if wants_history else None,
+                        require_boundary_prep=strategy_needs_prep,
+                        snapshot_path=snapshot_path,
+                    ),
                     name=f"{market_key} next-window prep",
                 )
 
@@ -321,7 +279,6 @@ async def run_bot_loop(
                 trading_settings=trading_settings,
                 schedule=schedule,
                 snapshot_path=snapshot_path,
-                listeners=listeners_for_this_session,
             )
 
             await settle_session(
@@ -345,48 +302,22 @@ async def run_bot_loop(
                 await arbiter.release(bot_id)
                 log_trade_event("Trading slot released", event="slot_released")
 
-            if next_state_task is not None:
-                live_state, pending_listeners = await next_state_task
-            else:
-                live_state = None
+            live_state = await next_state_task if next_state_task is not None else None
 
         except asyncio.CancelledError:
-            await _discard_next_state(next_state_task)
+            await _discard(next_state_task)
             await _discard(backfill_task)
             raise
         except Exception:
             # A network/API problem should not kill the whole bot during testing.
             logger.exception("Market session failed; retrying soon")
-            await _discard_next_state(next_state_task)
+            await _discard(next_state_task)
             live_state = None
-            pending_listeners = None
             await asyncio.sleep(retry_seconds)
 
 
-async def _discard_next_state(
-    task: "asyncio.Task[tuple[LiveMarketState, RunningListeners | None]] | None",
-) -> None:
-    """Cancel a background next-window-prep task we're no longer going to
-    use. It usually finishes within a few seconds while the current
-    session keeps running for minutes, so by the time we decide to
-    discard it, it likely already produced a RunningListeners that's
-    polling in the background against a LiveMarketState nobody will ever
-    hand to run_market_session -- stop that too, or it leaks forever.
-    """
-    if task is None:
-        return
-    if task.done() and not task.cancelled() and task.exception() is None:
-        _, listeners = task.result()
-        if listeners is not None:
-            await listeners.stop()
-        return
-    task.cancel()
-    with contextlib.suppress(asyncio.CancelledError, Exception):
-        await task
-
-
 async def _discard(task: "asyncio.Task | None") -> None:
-    """Cancel a background task (history backfill) we're no longer going to use."""
+    """Cancel a background task (next-window prep or history backfill) we're no longer going to use."""
     if task is None:
         return
     task.cancel()

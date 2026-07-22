@@ -16,7 +16,7 @@ session_rules allows. Read-only against live_state and session_state.
 """
 
 from bot.heartbeat import strategy_live_feeds
-from logging_setup import log_diagnostic_event
+from bot.logging_setup import log_diagnostic_event
 from market.state import LiveMarketState
 from strategies.base import BaseStrategy
 from trading.session_state import SessionState

@@ -38,7 +38,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from logging_setup import log_trade_event
+from bot.logging_setup import log_trade_event
 from configs.market_config import get_market_config
 from strategies.base import BaseStrategy
 from trading.funds import PortfolioBank

@@ -79,7 +79,7 @@ class BaseStrategy(ABC):
 
         Returns an optional short human-readable note describing what
         changed (e.g. "last bet lost, doubling") -- callers log it via
-        logging_setup.py::log_trade_event if not None, same as
+        bot/logging_setup.py::log_trade_event if not None, same as
         evaluate()'s StrategyResult.reason, so strategies stay pure
         decision logic and never do their own logging. None means nothing
         worth reporting (the default no-op, or e.g. still awaiting a
