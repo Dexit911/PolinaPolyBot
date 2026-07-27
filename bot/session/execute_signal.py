@@ -158,13 +158,20 @@ async def execute_trade_signal(
             entry_price=entry_ask_price,
             amount_usd=order.amount_usd,
         )
-    elif not strategy.has_open_trade_cycle:
-        # A claim that never resulted in a fill must not lock the roster
-        # -- release right away rather than waiting for bot/runner.py's
-        # post-resolution check. Skipped when the strategy already
-        # considers itself mid-cycle (e.g. CandleStreak sets its pending
-        # state as part of deciding to bet, before execution is attempted)
-        # -- that case releases the normal way, once the cycle actually
-        # closes.
+
+    # Release right away once this decision is fully resolved (filled or
+    # not) if the strategy has no reason to keep exclusive access -- e.g.
+    # Polina places at most one trade per session and never enters a
+    # cross-session recovery, so once that trade is placed there is
+    # nothing left for it to do with the slot; holding it until this
+    # session's window ends would starve a different-timeframe bot for no
+    # reason (this is what used to make two Polina bots on different
+    # timeframes look like they were "waiting on" each other). Skipped
+    # when the strategy already considers itself mid-cycle (e.g.
+    # CandleStreak sets its pending state as part of deciding to bet,
+    # before execution is attempted, and has_open_trade_cycle stays True
+    # until the cycle resolves) -- that case releases the normal way, via
+    # bot/runner.py's post-resolution check.
+    if not strategy.has_open_trade_cycle:
         await arbiter.release(bot_id)
         log_trade_event("Trading slot released", event="slot_released")

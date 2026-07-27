@@ -63,12 +63,18 @@ _SITE_PACKAGES_EXCLUDE_PREFIXES = (
 # CLAUDE.md: "not part of the live trading path") -- its telonex_data/
 # raw dataset alone is ~1.2GB, which was silently bloating every portable
 # build to ~1GB before this was added.
+# "*PolinaPolyBot_portable.zip" (wildcard, not an exact name) also catches
+# manually renamed/versioned copies of a previous build (e.g. "18.1
+# PolinaPolyBot_portable.zip") sitting in the project root -- an exact-name
+# match previously missed these and shipped a full nested copy of the last
+# build inside the new one.
 _APP_EXCLUDE = shutil.ignore_patterns(
     ".venv", ".git", ".gitignore", ".env", "tests", "logs",
+    ".idea", ".claude", ".pytest_cache",
     "packaging", "build_pyinstaller", "dist", "data_analysis",
     "build_portable.py", "trade_history_debug.txt",
-    "PolinaPolyBot_portable.zip", "PolinaPolyBot_portable",
-    "__pycache__", "*.pyc", ".pytest_cache",
+    "*PolinaPolyBot_portable.zip", "PolinaPolyBot_portable",
+    "__pycache__", "*.pyc",
 )
 
 

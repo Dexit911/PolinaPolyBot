@@ -8,7 +8,9 @@ __pycache__/
 .env
 
 # Packaged portable distribution (large binaries, rebuild via build_portable.py instead of committing)
-PolinaPolyBot_portable.zip
+# Leading "*" also catches manually renamed/versioned copies (e.g. "18Horoshaj versija
+# PolinaPolyBot_portable.zip", "19PolinaPolyBot_portable.zip") that an exact-name match would miss.
+*PolinaPolyBot_portable.zip
 build_pyinstaller/
 
 # Runtime-generated: bot logs, lock file, persisted trade ledger, ad-hoc

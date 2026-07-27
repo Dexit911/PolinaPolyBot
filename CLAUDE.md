@@ -245,9 +245,12 @@ preserved through the standard-prefix match, never translated).
   (`POLY_1271`). Wrong value shows up as spurious "insufficient balance" errors because the client checks
   the wrong address.
 - **`ActiveWindow` bounds are seconds *elapsed since the session started*, not wall-clock time.**
-  `configs/timeframe_config.py`'s `5m` entry (`ActiveWindow("04:00", "05:00")`) means trading is only
-  allowed in the last 60 seconds of each 5-minute window, not once a day. See
-  `trading/session_rules.py::is_inside_active_window`.
+  e.g. an entry of `ActiveWindow("04:00", "05:00")` on the `5m` timeframe would mean trading is only
+  allowed in the last 60 seconds of each 5-minute window, not once a day -- currently both configured
+  timeframes in `configs/timeframe_config.py` use the full window instead (`ActiveWindow("00:00",
+  "05:00")` for `5m`, `ActiveWindow("00:00", "15:00")` for `15m`), so a strategy is evaluated on every
+  heartbeat throughout the session, not just near the end. See `trading/session_rules.py::
+  is_inside_active_window`.
 - **`market/fetcher.py` is legacy/debug-only** (one-shot snapshot tool, run standalone via
   `python -m market.fetcher`). Not part of the live trading path.
 - **Only one bot *process* may run at a time** — `bot/process_lock.py::ProcessLock`, acquired before
