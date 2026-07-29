@@ -1,20 +1,24 @@
-"""Recurring no-trade schedule ("blackout windows").
+"""Recurring trading schedule, either a blacklist or a whitelist.
 
 Same idea as trading/timeframes.py's ActiveWindow, one level up: instead of
 gating where inside a market window trading is allowed, this gates when on
 the calendar the bot is allowed to trade at all -- e.g. a weekend blackout
-running from Friday evening through Monday morning.
+running from Friday evening through Monday morning, or (in whitelist mode)
+a fixed set of hours that are the *only* time trading is allowed.
 
-All times here are UTC (matching how the rest of the bot already treats
-timestamps -- see market/api.py). A BlackoutWindow with start_day/end_day
-set to None recurs every day at that time of day; with both set, it spans
-from that time on start_day to that time on end_day, wrapping across the
-week boundary if needed (e.g. Friday -> Monday).
+TimeWindow is deliberately mode-agnostic -- it's just "a recurring span of
+time", in UTC (matching how the rest of the bot already treats timestamps
+-- see market/api.py). A TimeWindow with start_day/end_day set to None
+recurs every day at that time of day; with both set, it spans from that
+time on start_day to that time on end_day, wrapping across the week
+boundary if needed (e.g. Friday -> Monday). What a window *means* --
+blocking trading vs. being the only time it's allowed -- is entirely
+ScheduleConfig.mode's call.
 """
 
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
-from enum import IntEnum
+from enum import IntEnum, StrEnum
 
 
 class Weekday(IntEnum):
@@ -27,9 +31,18 @@ class Weekday(IntEnum):
     SUNDAY = 6
 
 
+class ScheduleMode(StrEnum):
+    # windows list times trading is blocked; trading is allowed everywhere
+    # else. An empty windows list never blocks anything.
+    BLACKLIST = "blacklist"
+    # windows list the only times trading is allowed; trading is blocked
+    # everywhere else. An empty windows list blocks trading permanently.
+    WHITELIST = "whitelist"
+
+
 @dataclass(frozen=True, slots=True)
-class BlackoutWindow:
-    """One recurring no-trade window, in UTC.
+class TimeWindow:
+    """One recurring window, in UTC.
 
     Daily window (recurs every day): leave start_day/end_day as None.
     Only start_time/end_time matter, wrapping past midnight if end_time is
@@ -57,14 +70,16 @@ class BlackoutWindow:
 
 @dataclass(frozen=True, slots=True)
 class ScheduleConfig:
-    """A named set of blackout windows, with a single on/off switch.
+    """A named set of recurring windows, with a single on/off switch and a
+    mode that decides how `windows` is interpreted.
 
     Set enabled=False to turn the entire schedule rule off without
     touching trading/session_rules.py or removing the window definitions.
     """
 
     enabled: bool
-    blackout_windows: tuple[BlackoutWindow, ...] = ()
+    mode: ScheduleMode = ScheduleMode.BLACKLIST
+    windows: tuple[TimeWindow, ...] = ()
 
 
 _MINUTES_PER_DAY = 24 * 60
@@ -86,7 +101,7 @@ def _in_wrapping_range(value: int, start: int, end: int) -> bool:
 class _WindowMinutes:
     """A window's start/end expressed as minutes into its recurrence period,
     alongside now_ts's own position in that same period -- the shared basis
-    both is_within_blackout and blackout_ends_at need."""
+    every function below needs."""
 
     now: datetime
     now_minutes: int
@@ -95,7 +110,7 @@ class _WindowMinutes:
     period_minutes: int
 
 
-def _resolve(now_ts: int, window: BlackoutWindow) -> _WindowMinutes:
+def _resolve(now_ts: int, window: TimeWindow) -> _WindowMinutes:
     now = datetime.fromtimestamp(now_ts, tz=timezone.utc)
 
     if window.start_day is None:
@@ -116,21 +131,14 @@ def _resolve(now_ts: int, window: BlackoutWindow) -> _WindowMinutes:
     )
 
 
-def is_within_blackout(now_ts: int, window: BlackoutWindow) -> bool:
-    """Return whether now_ts (Unix seconds) falls inside one blackout window."""
+def is_within_window(now_ts: int, window: TimeWindow) -> bool:
+    """Return whether now_ts (Unix seconds) falls inside one window."""
     resolved = _resolve(now_ts, window)
     return _in_wrapping_range(resolved.now_minutes, resolved.start_minutes, resolved.end_minutes)
 
 
-def blackout_ends_at(now_ts: int, window: BlackoutWindow) -> int:
-    """Return the Unix timestamp (seconds) this window next reaches end_time.
-
-    Meant to be called once is_within_blackout(now_ts, window) is True, to
-    report when trading reopens -- but works from any now_ts, since it's
-    just "the next time end_time occurs after now".
-    """
-    resolved = _resolve(now_ts, window)
-    delta_minutes = resolved.end_minutes - resolved.now_minutes
+def _next_occurrence(resolved: _WindowMinutes, target_minutes: int) -> int:
+    delta_minutes = target_minutes - resolved.now_minutes
     if delta_minutes <= 0:
         delta_minutes += resolved.period_minutes
 
@@ -138,16 +146,65 @@ def blackout_ends_at(now_ts: int, window: BlackoutWindow) -> int:
     return int((now_floored + timedelta(minutes=delta_minutes)).timestamp())
 
 
-def active_blackout(now_ts: int, config: ScheduleConfig) -> BlackoutWindow | None:
-    """Return the first blackout window covering now_ts, or None if trading is allowed.
+def window_ends_at(now_ts: int, window: TimeWindow) -> int:
+    """Return the Unix timestamp (seconds) this window next reaches end_time.
 
-    Always returns None when config.enabled is False.
+    Meant to be called once is_within_window(now_ts, window) is True, to
+    report when a blacklist window's block lifts -- but works from any
+    now_ts, since it's just "the next time end_time occurs after now".
+    """
+    resolved = _resolve(now_ts, window)
+    return _next_occurrence(resolved, resolved.end_minutes)
+
+
+def window_opens_at(now_ts: int, window: TimeWindow) -> int:
+    """Return the Unix timestamp (seconds) this window next reaches start_time.
+
+    The whitelist-mode counterpart to window_ends_at -- "the next time
+    start_time occurs after now", used to report when a whitelist window
+    next opens trading back up.
+    """
+    resolved = _resolve(now_ts, window)
+    return _next_occurrence(resolved, resolved.start_minutes)
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduleBlock:
+    """Why check_schedule() says trading is blocked right now.
+
+    resumes_at is None only for an empty WHITELIST -- with no windows to
+    ever open trading back up, there's no next-resume time to report.
+    """
+
+    label: str
+    resumes_at: int | None
+
+
+def check_schedule(now_ts: int, config: ScheduleConfig) -> ScheduleBlock | None:
+    """Return why trading is blocked right now, or None if it's allowed.
+
+    Always returns None when config.enabled is False. Otherwise, meaning
+    depends on config.mode:
+      BLACKLIST -- blocked while now_ts falls inside any configured
+        window; resumes_at is that window's own end.
+      WHITELIST -- blocked *unless* now_ts falls inside one of the
+        configured windows; resumes_at is the soonest of every window's
+        next start.
     """
     if not config.enabled:
         return None
 
-    for window in config.blackout_windows:
-        if is_within_blackout(now_ts, window):
-            return window
+    matching = next((window for window in config.windows if is_within_window(now_ts, window)), None)
 
-    return None
+    if config.mode is ScheduleMode.BLACKLIST:
+        if matching is None:
+            return None
+        return ScheduleBlock(label=matching.label, resumes_at=window_ends_at(now_ts, matching))
+
+    # WHITELIST: allowed only inside a configured window.
+    if matching is not None:
+        return None
+    if not config.windows:
+        return ScheduleBlock(label="", resumes_at=None)
+    resumes_at = min(window_opens_at(now_ts, window) for window in config.windows)
+    return ScheduleBlock(label="", resumes_at=resumes_at)

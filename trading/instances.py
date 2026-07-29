@@ -31,7 +31,6 @@ from configs.market_config import MARKET_CONFIGS
 from strategies.candle_streak import CandleStreakSettings
 from strategies.polina import PolinaSettings
 from strategies.registry import SETTINGS_TYPES, STRATEGY_FACTORIES
-from trading.schedule import ScheduleConfig
 
 _BOT_ID_PATTERN_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_-")
 
@@ -49,7 +48,11 @@ class BotInstance:
     max_consecutive_losses is this bot's own circuit breaker (trading/
     risk_rules.py::check_loss_limit) -- the wallet floor/ceiling that
     used to sit alongside it is now global (see trading/funds::
-    BalanceService), shared by every bot in the manifest.
+    BalanceService), shared by every bot in the manifest. The no-trade
+    schedule (trading/schedule.py::ScheduleConfig) is also global now
+    (configs/schedule_config.py, edited from the GLOBAL tab) rather than
+    a field here -- every bot in the manifest observes the same blackout
+    windows.
     """
 
     bot_id: str
@@ -58,7 +61,6 @@ class BotInstance:
     strategy_key: str
     max_consecutive_losses: int | None
     strategy_settings: PolinaSettings | CandleStreakSettings
-    schedule: ScheduleConfig
 
 
 def validate_instances(instances: Sequence[BotInstance]) -> None:
@@ -164,7 +166,6 @@ def default_instance_from_legacy_configs(
     from configs.market_config import DEFAULT_MARKET_KEY
     from configs.polina_config import DEFAULT_POLINA_SETTINGS
     from configs.risk_config import DEFAULT_RISK_SETTINGS
-    from configs.schedule_config import DEFAULT_SCHEDULE_CONFIG
     from configs.strategy_config import DEFAULT_STRATEGY_KEY
 
     settings_by_strategy_key = {
@@ -180,5 +181,4 @@ def default_instance_from_legacy_configs(
         strategy_key=resolved_strategy_key,
         max_consecutive_losses=DEFAULT_RISK_SETTINGS.max_consecutive_losses,
         strategy_settings=settings_by_strategy_key[resolved_strategy_key],
-        schedule=DEFAULT_SCHEDULE_CONFIG,
     )

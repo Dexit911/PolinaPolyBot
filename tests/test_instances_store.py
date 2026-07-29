@@ -14,7 +14,6 @@ import pytest
 
 import ui.instances_store as instances_store
 from configs.polina_config import DEFAULT_POLINA_SETTINGS
-from configs.schedule_config import DEFAULT_SCHEDULE_CONFIG
 from trading.instances import BotInstance
 
 
@@ -33,7 +32,6 @@ def _instance(bot_id: str, market_key: str = "btc-5m") -> BotInstance:
         strategy_key="polina",
         max_consecutive_losses=None,
         strategy_settings=DEFAULT_POLINA_SETTINGS,
-        schedule=DEFAULT_SCHEDULE_CONFIG,
     )
 
 

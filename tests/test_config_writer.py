@@ -1,18 +1,20 @@
-"""Tests for ui/config_writer.py::render_instances_config.
+"""Tests for ui/config_writer.py::render_instances_config and
+render_schedule_config.
 
-Only the multi-bot manifest renderer is covered here -- the other
-render_*_config functions have no existing test coverage and are out of
-scope for this change.
+The other render_*_config functions have no existing test coverage and
+are out of scope for this change.
 """
 
 from __future__ import annotations
 
 import ast
+from datetime import time as dt_time
 
 from configs.candle_streak_config import DEFAULT_CANDLE_STREAK_SETTINGS
 from configs.schedule_config import DEFAULT_SCHEDULE_CONFIG
 from trading.instances import BotInstance, default_instance_from_legacy_configs
-from ui.config_writer import render_instances_config
+from trading.schedule import ScheduleConfig, ScheduleMode, TimeWindow
+from ui.config_writer import render_instances_config, render_schedule_config
 
 
 def test_render_instances_config_produces_valid_python():
@@ -32,7 +34,6 @@ def test_render_instances_config_round_trips_polina_and_candle_streak():
         strategy_key="candle_streak",
         max_consecutive_losses=5,
         strategy_settings=DEFAULT_CANDLE_STREAK_SETTINGS,
-        schedule=DEFAULT_SCHEDULE_CONFIG,
     )
 
     content = render_instances_config([polina_instance, candle_streak_instance])
@@ -61,15 +62,36 @@ def test_render_instances_config_preserves_priority_order():
     ]
 
 
-def test_render_instances_config_empty_blackout_windows(tmp_path):
-    from dataclasses import replace
-
-    instance = default_instance_from_legacy_configs(bot_id="main")
-    instance = replace(instance, schedule=replace(instance.schedule, blackout_windows=()))
-
-    content = render_instances_config([instance])
+def test_render_schedule_config_round_trips():
+    content = render_schedule_config(DEFAULT_SCHEDULE_CONFIG)
     ast.parse(content)
 
     namespace: dict[str, object] = {}
     exec(content, namespace)
-    assert namespace["BOT_INSTANCES"][0].schedule.blackout_windows == ()
+    assert namespace["DEFAULT_SCHEDULE_CONFIG"] == DEFAULT_SCHEDULE_CONFIG
+
+
+def test_render_schedule_config_empty_windows():
+    config = ScheduleConfig(enabled=True, windows=())
+
+    content = render_schedule_config(config)
+    ast.parse(content)
+
+    namespace: dict[str, object] = {}
+    exec(content, namespace)
+    assert namespace["DEFAULT_SCHEDULE_CONFIG"].windows == ()
+
+
+def test_render_schedule_config_whitelist_mode_round_trips():
+    config = ScheduleConfig(
+        enabled=True,
+        mode=ScheduleMode.WHITELIST,
+        windows=(TimeWindow(label="trading-hours", start_time=dt_time(9, 0), end_time=dt_time(17, 0)),),
+    )
+
+    content = render_schedule_config(config)
+    ast.parse(content)
+
+    namespace: dict[str, object] = {}
+    exec(content, namespace)
+    assert namespace["DEFAULT_SCHEDULE_CONFIG"] == config

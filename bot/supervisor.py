@@ -202,7 +202,6 @@ async def _run_one_bot(
             retry_seconds=retry_seconds,
             strategy_key=instance.strategy_key,
             max_consecutive_losses=instance.max_consecutive_losses,
-            schedule=instance.schedule,
             snapshot_path=snapshot_path_for_bot(instance.bot_id),
         )
     except asyncio.CancelledError:

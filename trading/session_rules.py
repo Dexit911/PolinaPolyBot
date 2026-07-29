@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from market.state import LiveMarketState
-from trading.schedule import ScheduleConfig, active_blackout, blackout_ends_at
+from trading.schedule import ScheduleConfig, check_schedule
 from trading.session_state import SessionState
 from trading.timeframes import TimeframeConfig
 
@@ -58,18 +58,19 @@ def check_session_rules(
             reason="Max trades per session reached",
         )
 
-    blackout = active_blackout(now_ts, schedule)
-    if blackout is not None:
-        label = f" ({blackout.label})" if blackout.label else ""
-        resumes_at = datetime.fromtimestamp(
-            blackout_ends_at(now_ts, blackout), tz=timezone.utc
-        ).strftime("%Y-%m-%d %H:%M UTC")
+    block = check_schedule(now_ts, schedule)
+    if block is not None:
+        label = f" ({block.label})" if block.label else ""
+        if block.resumes_at is None:
+            resumes_text = "no trading windows are currently configured"
+        else:
+            resumes_at = datetime.fromtimestamp(
+                block.resumes_at, tz=timezone.utc
+            ).strftime("%Y-%m-%d %H:%M UTC")
+            resumes_text = f"resumes {resumes_at}"
         return SessionRuleResult(
             allowed=False,
-            reason=(
-                f"Waiting for trading schedule{label} to allow trading again; "
-                f"resumes {resumes_at}"
-            ),
+            reason=f"Waiting for trading schedule{label} to allow trading again; {resumes_text}",
         )
 
     elapsed_seconds = now_ts - live_state.market_window_start

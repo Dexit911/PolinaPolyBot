@@ -16,7 +16,6 @@ from decimal import Decimal
 import bot.supervisor as supervisor_module
 from bot.supervisor import run_all_bots
 from configs.polina_config import DEFAULT_POLINA_SETTINGS
-from configs.schedule_config import DEFAULT_SCHEDULE_CONFIG
 from trading.funds import PortfolioBankSettings
 from trading.instances import BotInstance
 from trading.risk_rules import RiskSettings
@@ -40,7 +39,6 @@ def _instance(bot_id: str, market_key: str) -> BotInstance:
         strategy_key="polina",
         max_consecutive_losses=None,
         strategy_settings=DEFAULT_POLINA_SETTINGS,
-        schedule=DEFAULT_SCHEDULE_CONFIG,
     )
 
 

@@ -15,16 +15,18 @@ Notebook.forget()/add(), not destroyed -- see _show_global()/_show_bot())
 whenever the roster selection changes:
 
     - GLOBAL selected (the default): things genuinely shared across every
-      bot -- Risk (wallet floor/ceiling + trade limits), Timeframes,
-      Credentials, the merged ([bot_id]-tagged) log + Start/Stop control
-      (Run), and all-bots Stats. There is deliberately no global
-      Strategy/Schedule tab: those used to only serve as one-time
-      templates for a newly created bot and never affected an existing
+      bot -- Risk (wallet floor/ceiling + trade limits), Schedule (a
+      blacklist or whitelist of trading windows, ui/tabs/schedule_tab.py::
+      ScheduleTab -- one shared schedule for every bot, not a per-bot
+      setting), Timeframes, Credentials, the merged ([bot_id]-tagged) log +
+      Start/Stop control (Run), and all-bots Stats. There is deliberately
+      no global Strategy tab: that used to only serve as a one-time
+      template for a newly created bot and never affected an existing
       one, which was confusing -- a new bot now just starts from that
       strategy's own fixed built-in default (see ui/tabs/roster.py::
-      _AddBotDialog) and you edit it immediately after, in its own tabs.
-    - A bot selected: that bot's own Settings/Schedule/Logs/Stats (ui/
-      tabs/bot_tabs.py) -- "the same interface, scoped to one bot."
+      _AddBotDialog) and you edit it immediately after, in its own tab.
+    - A bot selected: that bot's own Settings/Logs/Stats (ui/tabs/
+      bot_tabs.py) -- "the same interface, scoped to one bot."
 
 Both the merged Run-tab log and any bot's own filtered Logs sub-tab read
 through one ui/log_hub.py::LogHub, which is the only thing that drains
@@ -41,11 +43,12 @@ from ui import instances_store
 from ui.bot_process import BotProcess
 from ui.i18n import t
 from ui.log_hub import LogHub
-from ui.tabs.bot_tabs import BotLogTab, BotScheduleTab, BotSettingsTab
+from ui.tabs.bot_tabs import BotLogTab, BotSettingsTab
 from ui.tabs.credentials_tab import CredentialsTab
 from ui.tabs.risk_tab import RiskTab
 from ui.tabs.roster import Roster
 from ui.tabs.run_tab import RunTab
+from ui.tabs.schedule_tab import ScheduleTab
 from ui.tabs.stats_tab import StatsTab
 from ui.tabs.timeframe_tab import TimeframeTab
 
@@ -89,6 +92,7 @@ class App:
 
         # GLOBAL tabs -- built once, re-added to the notebook by _show_global().
         self._risk_tab = RiskTab(self._notebook)
+        self._schedule_tab = ScheduleTab(self._notebook)
         self._timeframe_tab = TimeframeTab(self._notebook)
         self._run_tab = RunTab(self._notebook, self._bot_process, self._log_hub)
         self._credentials_tab = CredentialsTab(self._notebook)
@@ -96,6 +100,7 @@ class App:
 
         self._global_tabs: list[tuple[tk.Widget, str, object]] = [
             (self._risk_tab, t("Risk (global)"), self._risk_tab.reload),
+            (self._schedule_tab, t("Schedule"), self._schedule_tab.reload),
             (self._timeframe_tab, t("Timeframes"), self._timeframe_tab.reload),
             (self._run_tab, t("Run"), lambda: None),
             (self._credentials_tab, t("Credentials"), self._credentials_tab.refresh_status),
@@ -105,13 +110,11 @@ class App:
         # Per-bot tabs -- also built once; set_bot_id() repoints them
         # instead of recreating a widget set per bot.
         self._bot_settings_tab = BotSettingsTab(self._notebook)
-        self._bot_schedule_tab = BotScheduleTab(self._notebook)
         self._bot_log_tab = BotLogTab(self._notebook, log_hub=self._log_hub)
         self._bot_stats_tab = StatsTab(self._notebook, bot_id=None)
 
         self._bot_tabs: list[tuple[tk.Widget, str, object]] = [
             (self._bot_settings_tab, t("Settings"), self._bot_settings_tab.reload),
-            (self._bot_schedule_tab, t("Schedule"), self._bot_schedule_tab.reload),
             (self._bot_log_tab, t("Logs"), lambda: None),
             (self._bot_stats_tab, t("Stats"), self._bot_stats_tab.reload),
         ]
@@ -168,7 +171,6 @@ class App:
     def _show_bot(self, bot_id: str) -> None:
         self._current_selection = bot_id
         self._bot_settings_tab.set_bot_id(bot_id)
-        self._bot_schedule_tab.set_bot_id(bot_id)
         self._bot_log_tab.set_bot_id(bot_id)
         self._bot_stats_tab.set_bot_id(bot_id)
         self._swap_notebook_tabs(self._bot_tabs)

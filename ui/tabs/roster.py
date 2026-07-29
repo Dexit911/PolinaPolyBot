@@ -4,8 +4,9 @@ left of the main window (see ui/app.py).
 Shows every bot's market/strategy/enabled state and its own P&L (plus a
 TOTAL row across everyone, including legacy pre-migration ledger rows
 that have no bot_id at all), and lets you select one to see its own
-Strategy/Risk/Schedule/Logs/Stats -- the "GLOBAL" row (always first,
-unselectable/unremovable) switches back to the shared settings.
+Settings/Logs/Stats -- the "GLOBAL" row (always first,
+unselectable/unremovable) switches back to the shared settings (which
+now include the no-trade Schedule -- see ui/app.py).
 
 Priority for the trading slot (trading/funds::TradingSlotArbiter) is
 simply row order here -- top = highest. Add/Remove/Move edit configs/
@@ -23,7 +24,6 @@ from tkinter import messagebox, ttk
 from configs.candle_streak_config import DEFAULT_CANDLE_STREAK_SETTINGS
 from configs.market_config import MARKET_CONFIGS
 from configs.polina_config import DEFAULT_POLINA_SETTINGS
-from configs.schedule_config import DEFAULT_SCHEDULE_CONFIG
 from strategies.registry import STRATEGY_FACTORIES
 from trading.instances import BotInstance, validate_instances
 from trading.trade_history import DEFAULT_TRADE_HISTORY_PATH, load_trade_history
@@ -39,10 +39,12 @@ _SETTINGS_BY_STRATEGY_KEY = {
 
 
 class _AddBotDialog(tk.Toplevel):
-    """Modal Add dialog: bot_id, market, strategy. Settings/schedule for
-    a newly added bot always start from that strategy's own DEFAULT_*
-    template (see configs/*_config.py) -- editable afterward from the
-    bot's own Strategy/Schedule sub-tabs, same as any other bot.
+    """Modal Add dialog: bot_id, market, strategy. Settings for a newly
+    added bot always start from that strategy's own DEFAULT_* template
+    (see configs/*_config.py) -- editable afterward from the bot's own
+    Strategy sub-tab, same as any other bot. The no-trade schedule isn't
+    set here -- it's global (configs/schedule_config.py, GLOBAL tab),
+    shared by every bot including this new one.
     """
 
     def __init__(self, parent: tk.Widget, *, existing_bot_ids: set[str]) -> None:
@@ -101,7 +103,6 @@ class _AddBotDialog(tk.Toplevel):
             strategy_key=self._strategy.get(),
             max_consecutive_losses=None,
             strategy_settings=_SETTINGS_BY_STRATEGY_KEY[self._strategy.get()],
-            schedule=DEFAULT_SCHEDULE_CONFIG,
         )
         try:
             validate_instances([instance])

@@ -1,5 +1,7 @@
-"""Per-bot tab set: Settings, Schedule, Logs -- shown in place of the
-GLOBAL tabs when a bot is selected in the roster (see ui/app.py).
+"""Per-bot tab set: Settings, Logs, Stats -- shown in place of the
+GLOBAL tabs when a bot is selected in the roster (see ui/app.py). The
+no-trade schedule is no longer per-bot -- it's global (ui/tabs/
+schedule_tab.py::ScheduleTab), shared by every bot in the manifest.
 
 Same shape as the GLOBAL config tabs (build widgets once, reload()
 re-reads from disk, Save writes back), except the "disk" here is one
@@ -32,7 +34,6 @@ from strategies.registry import STRATEGY_CLASSES, STRATEGY_FACTORIES
 from strategies.types import BetSizingMode, Outcome
 from trading.instances import validate_instances
 from trading.outcome_catalog.ui_snapshot import load_outcome_catalog_snapshot, snapshot_path_for_bot
-from trading.schedule import BlackoutWindow, ScheduleConfig
 from ui import instances_store
 from ui.i18n import BET_SIZING_MODE_EN, BET_SIZING_MODE_RU, t
 from ui.log_hub import LogHub, extract_bot_id
@@ -46,7 +47,6 @@ from ui.tabs._widgets import (
     parse_optional_decimal,
     parse_optional_int,
 )
-from ui.tabs.schedule_tab import BlackoutWindowDialog, _window_end_text, _window_start_text, _window_type
 
 _SETTINGS_BY_STRATEGY_KEY = {
     "polina": DEFAULT_POLINA_SETTINGS,
@@ -314,131 +314,6 @@ class BotSettingsTab(ttk.Frame):
 
         try:
             instances_store.upsert_instance(updated)
-        except OSError as exc:
-            self._status.show_error(t("Could not write file: {exc}", exc=exc))
-            return
-
-        self._status.show_success(t("Saved {time}", time=f"{datetime.now():%H:%M:%S}"))
-
-
-class BotScheduleTab(ttk.Frame):
-    """Same shape as ui/tabs/schedule_tab.py::ScheduleTab, but reads/
-    writes one bot's own ScheduleConfig via ui/instances_store.py instead
-    of the shared configs/schedule_config.py singleton.
-    """
-
-    def __init__(self, parent: tk.Widget) -> None:
-        super().__init__(parent, padding=12)
-        self._bot_id: str | None = None
-        self._enabled_var = tk.BooleanVar(value=False)
-        self._windows: list[BlackoutWindow] = []
-        self._build()
-
-    def set_bot_id(self, bot_id: str) -> None:
-        self._bot_id = bot_id
-        self.reload()
-
-    def _build(self) -> None:
-        ttk.Checkbutton(self, text=t("Enabled"), variable=self._enabled_var).grid(
-            row=0, column=0, columnspan=3, sticky="w", padx=6, pady=(3, 8)
-        )
-
-        self._tree = ttk.Treeview(
-            self, columns=("type", "start", "end"), show="tree headings", height=8,
-        )
-        self._tree.heading("#0", text=t("Label"))
-        self._tree.heading("type", text=t("Type"))
-        self._tree.heading("start", text=t("Start (UTC)"))
-        self._tree.heading("end", text=t("End (UTC)"))
-        self._tree.column("#0", width=140)
-        self._tree.column("type", width=80)
-        self._tree.column("start", width=140)
-        self._tree.column("end", width=140)
-        self._tree.grid(row=1, column=0, columnspan=3, sticky="nsew", padx=6, pady=3)
-
-        button_row = ttk.Frame(self)
-        button_row.grid(row=2, column=0, columnspan=3, sticky="w", padx=6, pady=3)
-        ttk.Button(button_row, text=t("Add window..."), command=self._on_add).pack(side="left", padx=(0, 4))
-        ttk.Button(button_row, text=t("Edit selected..."), command=self._on_edit).pack(side="left", padx=4)
-        ttk.Button(button_row, text=t("Remove selected"), command=self._on_remove).pack(side="left", padx=4)
-
-        ttk.Button(self, text=t("Save"), command=self._on_save).grid(
-            row=3, column=0, sticky="w", padx=6, pady=(10, 3)
-        )
-        ttk.Button(self, text=t("Reload from file"), command=self.reload).grid(
-            row=3, column=1, sticky="w", padx=6, pady=(10, 3)
-        )
-        self._status = StatusLabel(self, row=4, columnspan=3)
-
-    def reload(self) -> None:
-        if self._bot_id is None:
-            return
-        instances = instances_store.load_instances()
-        instance = next((i for i in instances if i.bot_id == self._bot_id), None)
-        if instance is None:
-            self._status.show_error(t("Bot {bot_id!r} no longer exists.", bot_id=self._bot_id))
-            return
-
-        self._enabled_var.set(instance.schedule.enabled)
-        self._windows = list(instance.schedule.blackout_windows)
-        self._refresh_tree()
-        self._status.clear()
-
-    def _refresh_tree(self) -> None:
-        self._tree.delete(*self._tree.get_children())
-        for index, window in enumerate(self._windows):
-            self._tree.insert(
-                "", "end", iid=str(index), text=window.label or t("(no label)"),
-                values=(_window_type(window), _window_start_text(window), _window_end_text(window)),
-            )
-
-    def _selected_index(self) -> int | None:
-        selection = self._tree.selection()
-        return None if not selection else int(selection[0])
-
-    def _on_add(self) -> None:
-        dialog = BlackoutWindowDialog(self)
-        self.wait_window(dialog)
-        if dialog.result is not None:
-            self._windows.append(dialog.result)
-            self._refresh_tree()
-
-    def _on_edit(self) -> None:
-        index = self._selected_index()
-        if index is None:
-            return
-        dialog = BlackoutWindowDialog(self, initial=self._windows[index])
-        self.wait_window(dialog)
-        if dialog.result is not None:
-            self._windows[index] = dialog.result
-            self._refresh_tree()
-
-    def _on_remove(self) -> None:
-        index = self._selected_index()
-        if index is None:
-            return
-        del self._windows[index]
-        self._refresh_tree()
-
-    def _on_save(self) -> None:
-        if self._bot_id is None:
-            return
-        instances = instances_store.load_instances()
-        instance = next((i for i in instances if i.bot_id == self._bot_id), None)
-        if instance is None:
-            self._status.show_error(t("Bot {bot_id!r} no longer exists.", bot_id=self._bot_id))
-            return
-
-        try:
-            schedule = ScheduleConfig(
-                enabled=self._enabled_var.get(), blackout_windows=tuple(self._windows)
-            )
-        except (ValueError, TypeError) as exc:
-            self._status.show_error(str(exc))
-            return
-
-        try:
-            instances_store.upsert_instance(replace(instance, schedule=schedule))
         except OSError as exc:
             self._status.show_error(t("Could not write file: {exc}", exc=exc))
             return

@@ -3,7 +3,7 @@
 Used by ui/config_writer.py to regenerate configs/*.py files from settings
 built out of the UI's forms. Deliberately narrow -- only the value types
 that actually appear in PolinaSettings, RiskSettings, and
-ScheduleConfig/BlackoutWindow are supported. Anything else is a bug in the
+ScheduleConfig/TimeWindow are supported. Anything else is a bug in the
 caller, not something to silently coerce.
 """
 
@@ -12,7 +12,7 @@ from datetime import time
 from decimal import Decimal
 
 from strategies.types import BetSizingMode
-from trading.schedule import Weekday
+from trading.schedule import ScheduleMode, Weekday
 
 
 def render_literal(value: object) -> str:
@@ -31,6 +31,9 @@ def render_literal(value: object) -> str:
     # enum here).
     if isinstance(value, BetSizingMode):
         return f"BetSizingMode.{value.name}"
+    # ScheduleMode is a StrEnum too -- same reasoning as BetSizingMode above.
+    if isinstance(value, ScheduleMode):
+        return f"ScheduleMode.{value.name}"
     if isinstance(value, Decimal):
         return f'Decimal("{format(value, "f")}")'
     if isinstance(value, int):

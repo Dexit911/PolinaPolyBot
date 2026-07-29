@@ -67,10 +67,13 @@ One process now runs N bot instances as sibling asyncio tasks on one event loop 
 not coordinated across process boundaries.
 
 - **`trading/instances.py::BotInstance`** is one configured bot: `bot_id`, `market_key`, `strategy_key`,
-  its own `strategy_settings`/`schedule`/`max_consecutive_losses`. `validate_instances()` rejects duplicate
+  its own `strategy_settings`/`max_consecutive_losses`. `validate_instances()` rejects duplicate
   `bot_id`s and duplicate `market_key`s — **two bots on the same market isn't supported yet** (would need a
   shared per-market `OutcomeCatalog`/boundary-prep registry that doesn't exist). Position in the manifest
-  sequence *is* priority (index 0 highest) — there's no separate priority field.
+  sequence *is* priority (index 0 highest) — there's no separate priority field. The no-trade schedule
+  (`trading/schedule.py::ScheduleConfig`) is **not** a `BotInstance` field — it's global, one
+  `configs/schedule_config.py::DEFAULT_SCHEDULE_CONFIG` shared by every bot (edited from the GLOBAL
+  Schedule tab), same as the wallet floor/ceiling.
 - **`configs/instances.py`** is the UI-generated manifest (`BOT_INSTANCES` tuple), rendered by
   `ui/config_writer.py::render_instances_config` and validated at import time in whichever process imports
   it first. If it doesn't exist yet (pre-migration install, or a CLI-only user), `main.py`/`ui/
@@ -192,10 +195,11 @@ only one `ui/bot_process.py` subprocess (running however many bots) can be activ
 Layout: `ui/tabs/roster.py::Roster` (bot list + per-bot P&L + a TOTAL, always visible on the left) selects
 between two tab sets shown in the same `ttk.Notebook` on the right (`ui/app.py` swaps them via
 `Notebook.forget()`/`add()`, not by destroying/recreating widgets):
-- **GLOBAL** (the default): today's Strategy/Risk/Schedule/Timeframes/Credentials/Stats tabs, now doubling
-  as templates for newly added bots plus genuinely global settings (wallet floor/ceiling, timeframes); Run
-  is now just Start/Stop/Live plus the *merged*, `[bot_id]`-tagged log stream across every bot.
-- **A selected bot** (`ui/tabs/bot_tabs.py`): that bot's own Settings/Schedule/Logs/Stats — "the same
+- **GLOBAL** (the default): Risk/Schedule/Timeframes/Credentials/Stats tabs — genuinely global settings
+  (wallet floor/ceiling, the no-trade blackout schedule shared by every bot, timeframes); Run is just
+  Start/Stop/Live plus the *merged*, `[bot_id]`-tagged log stream across every bot. There's no global
+  Strategy tab — a newly added bot just starts from that strategy's own fixed built-in default.
+- **A selected bot** (`ui/tabs/bot_tabs.py`): that bot's own Settings/Logs/Stats — "the same
   interface, scoped to one bot." Enabling/disabling or reordering a bot here edits `configs/instances.py`
   but only takes effect on the *next* Start — there's no live per-bot stop/reorder of an already-running
   subprocess yet.

@@ -8,7 +8,6 @@ import pytest
 
 from configs.candle_streak_config import DEFAULT_CANDLE_STREAK_SETTINGS
 from configs.polina_config import DEFAULT_POLINA_SETTINGS
-from configs.schedule_config import DEFAULT_SCHEDULE_CONFIG
 from trading.instances import (
     BotInstance,
     default_instance_from_legacy_configs,
@@ -38,7 +37,6 @@ def _instance(
         strategy_key=strategy_key,
         max_consecutive_losses=max_consecutive_losses,
         strategy_settings=strategy_settings,
-        schedule=DEFAULT_SCHEDULE_CONFIG,
     )
 
 
@@ -75,7 +73,6 @@ def test_unknown_strategy_key_rejected():
         strategy_key="not-a-real-strategy",
         max_consecutive_losses=None,
         strategy_settings=DEFAULT_POLINA_SETTINGS,
-        schedule=DEFAULT_SCHEDULE_CONFIG,
     )
     with pytest.raises(ValueError, match="unknown strategy_key"):
         validate_instances([instance])
