@@ -12,7 +12,8 @@ from trading.risk_rules import RiskSettings
 
 DEFAULT_RISK_SETTINGS = RiskSettings(
     enabled=True,
-    min_wallet_balance_usd=None,
+    min_wallet_balance_usd=Decimal("35"),
     max_wallet_balance_usd=None,
     max_consecutive_losses=None,
+    switch_to_paper_after_losses=None,
 )

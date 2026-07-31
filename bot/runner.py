@@ -22,7 +22,7 @@ from market.price_service import PriceService
 from market.state import LiveMarketState
 from strategies.base import BaseStrategy
 from trading.execution import TradeExecutor
-from trading.funds import BalanceService, PortfolioBank, TradingSlotArbiter
+from trading.funds import BalanceService, LiveLossGuard, PortfolioBank, TradingSlotArbiter
 from trading.outcome_catalog import (
     OutcomeCatalog,
     backfill_outcome_catalog,
@@ -62,6 +62,7 @@ async def run_bot_loop(
     trading_settings: TradingSettings | None = None,
     schedule: ScheduleConfig | None = None,
     snapshot_path: Path | None = None,
+    live_loss_guard: LiveLossGuard | None = None,
 ) -> None:
     """Keep starting market sessions until the process is cancelled.
 
@@ -84,15 +85,18 @@ async def run_bot_loop(
     settlement.py), so the ledger (shared across bots) can tell whose
     session was whose.
 
-    arbiter/balance_service/price_service are shared across every bot in
-    the process (see trading/funds and market/price_service.py) -- this
-    loop only ever calls them, it never constructs them. price_service is
-    just threaded straight through to initialize_market_state()/
-    run_market_session() -- this loop doesn't call it directly.
-    max_consecutive_losses is this bot's own circuit-breaker limit
-    (RiskState itself stays per-bot, created fresh below); the wallet
-    floor/ceiling that used to live in this same check is now global, via
-    balance_service.check_global_risk().
+    arbiter/balance_service/price_service/live_loss_guard are shared across
+    every bot in the process (see trading/funds and market/price_service.py)
+    -- this loop only ever calls them, it never constructs them.
+    price_service is just threaded straight through to
+    initialize_market_state()/run_market_session() -- this loop doesn't
+    call it directly. max_consecutive_losses is this bot's own circuit-
+    breaker limit (RiskState itself stays per-bot, created fresh below);
+    the wallet floor/ceiling that used to live in this same check is now
+    global, via balance_service.check_global_risk() -- live_loss_guard is
+    the same idea for real-money losing streaks (see trading/funds::
+    LiveLossGuard), fed this bot's resolved result via settle_session()
+    below.
     """
     if retry_seconds <= 0:
         raise ValueError("retry_seconds must be greater than 0")
@@ -208,8 +212,10 @@ async def run_bot_loop(
         # time (Gamma hadn't settled it yet) -- see trading/outcome_
         # resolution.py and trading/pending_resolution.py for why this is a
         # retry instead of a guess. No-op, no network calls, if nothing's
-        # pending. Purely for the persisted ledger (Stats tab) and the
-        # strategy's own on_session_resolved() notification -- unrelated to
+        # pending. Updates the persisted ledger (Stats tab), the strategy's
+        # own on_session_resolved() notification, and live_loss_guard (a
+        # real-money loss that was still pending at settle_session() time
+        # must still count once Gamma confirms it here) -- unrelated to
         # outcome_catalog, which is fed independently from our own anchor-
         # price captures (see bot/session/prepare.py::initialize_market_state).
         await retry_pending_resolutions(
@@ -218,6 +224,7 @@ async def run_bot_loop(
             strategy=strategy,
             market_key=market_key,
             bank=bank,
+            live_loss_guard=live_loss_guard,
         )
 
         # Patches any catalog entry a missed RTDS anchor capture left as
@@ -290,6 +297,7 @@ async def run_bot_loop(
                 bot_id=bot_id,
                 strategy_key=strategy_key,
                 market_key=market_key,
+                live_loss_guard=live_loss_guard,
             )
 
             # Give up the shared trading slot once this bot's own cycle is

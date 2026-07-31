@@ -67,6 +67,14 @@ class SessionRecord:
     strategy_key: str | None = None
     market_key: str | None = None
     record_id: str | None = None
+    # When the trade actually fired (EntryContext.entered_at_ms), as opposed
+    # to resolved_at_ms above (when this session's outcome was settled --
+    # up to a full window later). None for traded=False rows and any record
+    # written before this field existed. This is the timestamp to bucket by
+    # hour/day-of-week when analyzing when trading is most active --
+    # resolved_at_ms is systematically late for that by however long the
+    # session window ran after entry.
+    entered_at_ms: int | None = None
 
     def to_json_dict(self) -> dict[str, object]:
         return {
@@ -85,6 +93,7 @@ class SessionRecord:
             "strategy_key": self.strategy_key,
             "market_key": self.market_key,
             "record_id": self.record_id,
+            "entered_at_ms": self.entered_at_ms,
         }
 
     @staticmethod
@@ -99,6 +108,7 @@ class SessionRecord:
 
         outcome_held = data.get("outcome_held")
         resolved_outcome = data.get("resolved_outcome")
+        entered_at_ms = data.get("entered_at_ms")
         return SessionRecord(
             market_slug=str(data["market_slug"]),
             resolved_at_ms=int(data["resolved_at_ms"]),
@@ -113,6 +123,7 @@ class SessionRecord:
             strategy_key=_optional_str("strategy_key"),
             market_key=_optional_str("market_key"),
             record_id=_optional_str("record_id"),
+            entered_at_ms=None if entered_at_ms is None else int(entered_at_ms),
         )
 
 
@@ -122,9 +133,10 @@ def compute_pnl_usd(*, entry_price: Decimal, amount_usd: Decimal, won: bool) -> 
     A winning share redeems for $1; a losing share redeems for $0. Buying
     amount_usd worth of shares at entry_price gets amount_usd/entry_price
     shares, so a win nets amount_usd * (1/entry_price - 1); a loss forfeits
-    the whole stake. Same approximation caveat as entry_price itself (see
-    trading/session_state.py::EntryContext) -- based on the requested
-    price, not a confirmed fill.
+    the whole stake. Exact for a live trade, since entry_price there is the
+    real fill price Polymarket reported back (see trading/session_state.py::
+    EntryContext); still an estimate for paper trades, which have no real
+    fill to read.
     """
     if not won:
         return -amount_usd

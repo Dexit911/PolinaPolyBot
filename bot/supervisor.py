@@ -7,8 +7,10 @@ Easy idea:
     file's only job is to build one set of those parameters per enabled
     BotInstance and run them all as sibling asyncio tasks, plus own the
     things that must be shared across all of them: trading/funds's
-    BalanceService (one wallet balance) and TradingSlotArbiter (one
-    trading slot, priority-ordered by manifest position), and market/
+    BalanceService (one wallet balance), TradingSlotArbiter (one
+    trading slot, priority-ordered by manifest position), and
+    LiveLossGuard (one real-money losing-streak breaker, shared since
+    every bot trades through the same executor), and market/
     rtds_hub.py's RTDSHub (one RTDS connection per symbol, deduplicated
     across every bot -- see market/price_service.py::PriceService, the
     adapter actually passed down to bot/runner.py). _prewarm_all_markets()
@@ -47,8 +49,14 @@ from market.price_service import PriceService
 from market.rtds_hub import RTDSHub
 from strategies.candle_streak_state import state_path_for_bot
 from strategies.registry import build_strategy
-from trading.execution import TradeExecutor
-from trading.funds import BalanceService, PortfolioBank, PortfolioBankSettings, TradingSlotArbiter
+from trading.execution import SwitchableExecutor, TradeExecutor
+from trading.funds import (
+    BalanceService,
+    LiveLossGuard,
+    PortfolioBank,
+    PortfolioBankSettings,
+    TradingSlotArbiter,
+)
 from trading.instances import BotInstance
 from trading.outcome_catalog import OutcomeCatalog
 from trading.outcome_catalog.ui_snapshot import snapshot_path_for_bot
@@ -92,6 +100,13 @@ async def run_all_bots(
         [instance.bot_id for instance in instances], arbitration_seconds=arbitration_seconds
     )
     bank = PortfolioBank(portfolio_bank_settings.starting_balance_usd)
+    # Only meaningful when running live through a SwitchableExecutor (see
+    # main.py::build_executor) -- constructed with executor=None otherwise,
+    # which makes every record_session() call downstream a no-op.
+    live_loss_guard = LiveLossGuard(
+        executor=executor if isinstance(executor, SwitchableExecutor) else None,
+        limit=risk_settings.switch_to_paper_after_losses,
+    )
     hub = RTDSHub(listener_config=listener_config)
     price_service = PriceService(hub, listener_config=listener_config)
     await _prewarm_all_markets(hub)
@@ -110,6 +125,7 @@ async def run_all_bots(
                 price_service=price_service,
                 evaluate_every_seconds=evaluate_every_seconds,
                 retry_seconds=retry_seconds,
+                live_loss_guard=live_loss_guard,
             ),
             name=instance.bot_id,
         )
@@ -162,6 +178,7 @@ async def _run_one_bot(
     price_service: PriceService,
     evaluate_every_seconds: float,
     retry_seconds: float,
+    live_loss_guard: LiveLossGuard,
 ) -> None:
     # Set once, at the very start of this bot's own task -- every log
     # line this bot's run_bot_loop() (and anything it awaits: its own
@@ -203,6 +220,7 @@ async def _run_one_bot(
             strategy_key=instance.strategy_key,
             max_consecutive_losses=instance.max_consecutive_losses,
             snapshot_path=snapshot_path_for_bot(instance.bot_id),
+            live_loss_guard=live_loss_guard,
         )
     except asyncio.CancelledError:
         raise

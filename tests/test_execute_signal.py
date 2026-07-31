@@ -15,7 +15,7 @@ from bot.session.execute_signal import execute_trade_signal
 from market.state import LiveMarketState, MarketSnapshot
 from strategies.result import OrderIntent, StrategyResult
 from strategies.types import Outcome, OrderSide, TimeInForce
-from trading.execution import PaperExecutor
+from trading.execution import ExecutionResult, PaperExecutor
 from trading.funds import BalanceService, TradingSlotArbiter
 from trading.risk_rules import RiskSettings
 from trading.session_state import SessionState
@@ -136,6 +136,50 @@ async def test_no_cycle_strategy_releases_slot_immediately_after_a_fill():
     await _execute(_NoCycleStrategy(), bot_id="a", arbiter=arbiter)
 
     assert arbiter.holder_id() is None
+
+
+class _FakeLiveExecutor:
+    """Stands in for LiveExecutor: reports a fixed actual_price, distinct
+    from the snapshot's up_best_ask (0.6), so a test can tell which one
+    session_state actually recorded.
+    """
+
+    def __init__(self, actual_price: Decimal) -> None:
+        self._actual_price = actual_price
+
+    async def execute(self, order: OrderIntent) -> ExecutionResult:
+        return ExecutionResult(success=True, reason="filled", actual_price=self._actual_price)
+
+    async def get_balance_usd(self) -> Decimal | None:
+        return None
+
+
+@async_test
+async def test_records_actual_fill_price_over_the_snapshot_ask():
+    """Once a live order reports back the price it actually filled at, that
+    -- not the pre-trade ask snapshot -- is what must land in session_state,
+    since it's the real number Polymarket charged.
+    """
+    snapshot = _snapshot()
+    actual_price = Decimal("0.65")
+    arbiter = TradingSlotArbiter(["a"], arbitration_seconds=0.01)
+    balance_service = BalanceService(PaperExecutor(), RiskSettings(enabled=False))
+    session_state = SessionState(market_slug=snapshot.market_slug)
+
+    await execute_trade_signal(
+        result=_trade_signal(snapshot),
+        executor=_FakeLiveExecutor(actual_price),
+        session_state=session_state,
+        live_state=_live_state(snapshot),
+        arbiter=arbiter,
+        balance_service=balance_service,
+        bot_id="a",
+        strategy=_NoCycleStrategy(),
+    )
+
+    assert session_state.entry is not None
+    assert session_state.entry.entry_price == actual_price
+    assert session_state.entry.entry_price != snapshot.up_best_ask
 
 
 @async_test

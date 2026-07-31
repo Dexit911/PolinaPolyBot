@@ -18,6 +18,7 @@ from py_clob_client_v2.exceptions import PolyApiException, PolyException
 
 from bot.logging_setup import log_trade_event
 from strategies.result import OrderIntent
+from strategies.types import OrderSide
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +26,12 @@ class ExecutionResult:
     success: bool
     reason: str
     raw_response: dict[str, Any] | None = None
+    # The price Polymarket actually filled at, read back from raw_response --
+    # None for PaperExecutor (nothing real to read back) or when a live fill's
+    # response didn't carry parseable amounts. Callers (bot/session/
+    # execute_signal.py) fall back to the pre-trade snapshot ask when this is
+    # None, since that's the only price estimate they have without it.
+    actual_price: Decimal | None = None
 
 
 class TradeExecutor(Protocol):
@@ -140,6 +147,7 @@ class LiveExecutor:
             success=success,
             reason=f"Live order {'accepted' if success else 'rejected'}: {response}",
             raw_response=raw_response,
+            actual_price=self._extract_actual_price(order, raw_response) if success else None,
         )
         self._log(order, result)
         return result
@@ -190,6 +198,32 @@ class LiveExecutor:
             return None
 
     @staticmethod
+    def _extract_actual_price(order: OrderIntent, response: dict[str, Any] | None) -> Decimal | None:
+        """The price Polymarket actually placed the order at, back-computed
+        from the filled makingAmount/takingAmount the exchange echoes in the
+        order response -- both scaled by the same fixed-point factor, so
+        their ratio is the real per-share price regardless of that factor.
+        This is the source of truth for stats; the pre-trade ask snapshot
+        (bot/session/execute_signal.py::_ask_price_for_outcome) is only ever
+        an estimate of what the strategy saw before slippage/book movement.
+        """
+        if response is None:
+            return None
+        try:
+            making = Decimal(str(response["makingAmount"]))
+            taking = Decimal(str(response["takingAmount"]))
+        except (KeyError, TypeError, ValueError, ArithmeticError):
+            return None
+
+        if order.side == OrderSide.BUY:
+            if taking == 0:
+                return None
+            return making / taking
+        if making == 0:
+            return None
+        return taking / making
+
+    @staticmethod
     def _response_indicates_success(response: Any) -> bool:
         if not isinstance(response, dict):
             return False
@@ -207,3 +241,43 @@ class LiveExecutor:
         if response.get("error") or response.get("errorMsg"):
             return False
         return bool(response.get("success", True))
+
+
+class SwitchableExecutor:
+    """Wraps a live executor with a one-way escape hatch to paper trading.
+
+    Starts out delegating every call to `live`. trip_to_paper() flips it to
+    delegate to `paper` instead, permanently, for the rest of the process --
+    there's no switching back, since the whole point is "stop risking real
+    money for the rest of this run" (see trading/funds::LiveLossGuard, the
+    only intended caller of trip_to_paper()). Once tripped, get_balance_usd()
+    returns None like any paper executor, which is also what makes
+    trading/funds::BalanceService's wallet floor/ceiling checks stop
+    applying -- same as running with --live omitted entirely.
+    """
+
+    def __init__(self, live: TradeExecutor, paper: TradeExecutor) -> None:
+        self._live = live
+        self._paper = paper
+        self._active: TradeExecutor = live
+
+    @property
+    def is_live(self) -> bool:
+        return self._active is self._live
+
+    def trip_to_paper(self, reason: str) -> None:
+        if not self.is_live:
+            return
+        self._active = self._paper
+        log_trade_event(
+            f"Switching to PAPER mode: {reason}",
+            event="live_trading_disabled",
+            level=logging.WARNING,
+            reason=reason,
+        )
+
+    async def execute(self, order: OrderIntent) -> ExecutionResult:
+        return await self._active.execute(order)
+
+    async def get_balance_usd(self) -> Decimal | None:
+        return await self._active.get_balance_usd()

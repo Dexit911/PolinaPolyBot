@@ -35,6 +35,7 @@ def _record(
     strategy_key=None,
     market_key=None,
     record_id=None,
+    entered_at_ms=None,
 ):
     return SessionRecord(
         market_slug=market_slug,
@@ -50,6 +51,7 @@ def _record(
         strategy_key=strategy_key,
         market_key=market_key,
         record_id=record_id,
+        entered_at_ms=entered_at_ms,
     )
 
 
@@ -134,6 +136,24 @@ def test_session_record_json_round_trip_preserves_bot_identity():
     assert restored == record
 
 
+def test_session_record_json_round_trip_preserves_entered_at_ms():
+    """entered_at_ms is the timestamp analysis should bucket by (hour of
+    day, day of week, etc.) to find when trading is most active --
+    resolved_at_ms lags behind it by however long the session window ran
+    after entry, so it must survive the round trip separately.
+    """
+    record = _record(
+        outcome_held=Outcome.UP,
+        resolved_outcome=Outcome.UP,
+        won=True,
+        pnl_usd=Decimal("5.00"),
+        entered_at_ms=1_700_000_000_000,
+    )
+    restored = SessionRecord.from_json_dict(record.to_json_dict())
+    assert restored == record
+    assert restored.entered_at_ms == 1_700_000_000_000
+
+
 def test_legacy_json_line_without_identity_fields_loads_with_none():
     legacy_dict = {
         "market_slug": "btc-updown-5m-1",
@@ -151,6 +171,7 @@ def test_legacy_json_line_without_identity_fields_loads_with_none():
     assert restored.strategy_key is None
     assert restored.market_key is None
     assert restored.record_id is None
+    assert restored.entered_at_ms is None
 
 
 def test_update_resolved_outcome_matches_by_record_id_not_slug(tmp_path):

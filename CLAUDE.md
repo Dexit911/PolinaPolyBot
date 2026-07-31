@@ -94,6 +94,14 @@ not coordinated across process boundaries.
   BaseStrategy.has_open_trade_cycle`, default `False`; `CandleStreakStrategy` overrides it to stay `True`
   through an open martingale recovery, since interrupting one mid-cycle would lock in its losses).
   `bank.py::PortfolioBank` is the shared, simulated bankroll every bot's bet sizing draws from.
+  `live_loss_guard.py::LiveLossGuard` is the process-wide real-money circuit breaker: optional
+  (`RiskSettings.switch_to_paper_after_losses`, `None` = off), fed each session's resolved win/loss via
+  `record_session()` from both `bot/settlement.py` (immediate Gamma resolution) and `trading/pending_
+  resolution.py` (a resolution that was still pending at settlement time) — losses that would otherwise be
+  missed entirely if only the immediate path counted. Once the configured number of consecutive real-money
+  losses is reached, it calls `trading/execution.py::SwitchableExecutor.trip_to_paper()`, which permanently
+  swaps the one executor every bot shares from live to paper for the rest of the run (see "Execution
+  boundary" below) — no restart needed, and no way back to live without one.
 - **`bot/logging_setup.py::CURRENT_BOT_ID`** (a `ContextVar`, set once per bot task by the supervisor) is
   how every log line gets attributed to the right bot without threading a logger/id through every call
   site — asyncio copies context into `create_task`/`to_thread`, so a bot's own background prep task and
@@ -175,13 +183,19 @@ against the same feed.
 
 ### Execution boundary
 
-`trading/execution.py::TradeExecutor` (Protocol) has two implementations: `PaperExecutor` (simulated,
-in-process) and `LiveExecutor` (real orders via `py_clob_client_v2`). `bot/session/execute_signal.py` never
-knows which one is active; it's shared by every bot instance in the process. Order gating happens in three
-layers: `trading/session_rules.py` (per-session, checked every heartbeat — trade count, active window,
-schedule), `trading/risk_rules.py` (per-bot consecutive-loss breaker, checked once per session-start
-attempt, plus the global wallet floor/ceiling now living in `trading/funds/balance.py::BalanceService`),
-and the shared `TradingSlotArbiter` claim right before submission (see "Multi-bot" above).
+`trading/execution.py::TradeExecutor` (Protocol) has two real implementations: `PaperExecutor` (simulated,
+in-process) and `LiveExecutor` (real orders via `py_clob_client_v2`), plus `SwitchableExecutor`, a
+`TradeExecutor` itself that wraps a `LiveExecutor`/`PaperExecutor` pair and delegates to whichever is
+currently active — `main.py::build_executor` wraps every `--live` run in one so `trading/funds::
+LiveLossGuard` has something to call `trip_to_paper()` on (a one-way switch: once tripped, every call
+delegates to the paper side for the rest of the run). `bot/session/execute_signal.py` never knows which
+variant is active; it's shared by every bot instance in the process. Order gating happens in three layers:
+`trading/session_rules.py` (per-session, checked every heartbeat — trade count, active window, schedule),
+`trading/risk_rules.py` (per-bot consecutive-loss breaker, checked once per session-start attempt, plus the
+global wallet floor/ceiling now living in `trading/funds/balance.py::BalanceService`), and the shared
+`TradingSlotArbiter` claim right before submission (see "Multi-bot" above). `LiveLossGuard` (see "Multi-bot"
+above) is a fourth, orthogonal layer — it doesn't gate any one order, it flips which executor every future
+order goes through.
 
 ### GUI never touches bot internals
 
@@ -268,3 +282,10 @@ preserved through the standard-prefix match, never translated).
   funds/arbiter.py::TradingSlotArbiter`.
 - **Enabling/disabling or reordering a bot in the roster only takes effect on the next Start** — there's no
   live IPC into a running subprocess to stop or re-prioritize one bot without restarting the whole process.
+- **`LiveLossGuard`'s live→paper trip is permanent for the process's lifetime** — there's no live→paper→live
+  auto-recovery; once tripped, restarting with `--live` is the only way back to real orders. It also only
+  reacts as fast as a session's outcome is actually confirmed by Gamma: near-instant if Gamma has already
+  settled the market by the time `bot/settlement.py::settle_session` checks, but if Gamma is still lagging
+  at that moment, the loss isn't counted until `trading/pending_resolution.py::retry_pending_resolutions`
+  confirms it later — which normally only runs once per session-start attempt (i.e. once per window
+  boundary), not on a tight timer.

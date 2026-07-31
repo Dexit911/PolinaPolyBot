@@ -7,11 +7,14 @@ Same async_test-over-asyncio.run pattern as tests/test_outcome_backfill.py
 from __future__ import annotations
 
 import asyncio
+from decimal import Decimal
 from functools import wraps
 
 from configs.market_config import MarketConfig
 from strategies.types import Outcome
 from trading import pending_resolution as pending_resolution_module
+from trading.execution import PaperExecutor, SwitchableExecutor
+from trading.funds import LiveLossGuard
 from trading.pending_resolution import retry_pending_resolutions
 from trading.trade_history import SessionRecord, TradeHistory
 
@@ -45,6 +48,32 @@ def _pending_record(*, market_slug, bot_id=None, record_id=None) -> SessionRecor
         bot_id=bot_id,
         record_id=record_id,
     )
+
+
+def _traded_pending_record(*, market_slug, outcome_held, bot_id=None, record_id=None) -> SessionRecord:
+    return SessionRecord(
+        market_slug=market_slug,
+        resolved_at_ms=1,
+        traded=True,
+        outcome_held=outcome_held,
+        entry_price=Decimal("0.5"),
+        amount_usd=Decimal("5"),
+        bot_id=bot_id,
+        record_id=record_id,
+    )
+
+
+class _StubStrategy:
+    def on_session_resolved(self, **kwargs):
+        return None
+
+
+class _StubLiveExecutor:
+    async def execute(self, order):  # pragma: no cover - unused here
+        raise NotImplementedError
+
+    async def get_balance_usd(self):  # pragma: no cover - unused here
+        return None
 
 
 @async_test
@@ -117,3 +146,82 @@ async def test_no_market_key_and_no_bot_id_retries_nothing(monkeypatch):
     await retry_pending_resolutions(history)
 
     assert calls == []
+
+
+# ---------------------------------------------------------- live_loss_guard
+
+
+@async_test
+async def test_late_confirmed_loss_still_trips_live_loss_guard(monkeypatch, tmp_path):
+    """The whole point of wiring live_loss_guard in here: a real-money
+    loss that Gamma hadn't confirmed yet at settle_session() time must
+    still count once this retry confirms it, not be silently dropped.
+    """
+    record = _traded_pending_record(
+        market_slug="btc-updown-5m-100", outcome_held=Outcome.UP, bot_id="btc-5m-bot", record_id="r1"
+    )
+    history = TradeHistory(records=[record])
+
+    async def fake_resolve(*, market_slug):
+        return Outcome.DOWN  # held UP, resolved DOWN -- a loss
+
+    monkeypatch.setattr(pending_resolution_module, "resolve_session_outcome", fake_resolve)
+
+    executor = SwitchableExecutor(_StubLiveExecutor(), PaperExecutor())
+    guard = LiveLossGuard(executor=executor, limit=1)
+
+    await retry_pending_resolutions(
+        history,
+        bot_id="btc-5m-bot",
+        strategy=_StubStrategy(),
+        live_loss_guard=guard,
+        path=tmp_path / "trade_history.jsonl",
+    )
+
+    assert not executor.is_live
+
+
+@async_test
+async def test_late_confirmed_win_does_not_trip_live_loss_guard(monkeypatch, tmp_path):
+    record = _traded_pending_record(
+        market_slug="btc-updown-5m-100", outcome_held=Outcome.UP, bot_id="btc-5m-bot", record_id="r1"
+    )
+    history = TradeHistory(records=[record])
+
+    async def fake_resolve(*, market_slug):
+        return Outcome.UP  # held UP, resolved UP -- a win
+
+    monkeypatch.setattr(pending_resolution_module, "resolve_session_outcome", fake_resolve)
+
+    executor = SwitchableExecutor(_StubLiveExecutor(), PaperExecutor())
+    guard = LiveLossGuard(executor=executor, limit=1)
+
+    await retry_pending_resolutions(
+        history,
+        bot_id="btc-5m-bot",
+        strategy=_StubStrategy(),
+        live_loss_guard=guard,
+        path=tmp_path / "trade_history.jsonl",
+    )
+
+    assert executor.is_live
+
+
+@async_test
+async def test_omitting_live_loss_guard_does_not_raise(monkeypatch, tmp_path):
+    record = _traded_pending_record(
+        market_slug="btc-updown-5m-100", outcome_held=Outcome.UP, bot_id="btc-5m-bot", record_id="r1"
+    )
+    history = TradeHistory(records=[record])
+
+    async def fake_resolve(*, market_slug):
+        return Outcome.DOWN
+
+    monkeypatch.setattr(pending_resolution_module, "resolve_session_outcome", fake_resolve)
+
+    await retry_pending_resolutions(
+        history,
+        bot_id="btc-5m-bot",
+        strategy=_StubStrategy(),
+        path=tmp_path / "trade_history.jsonl",
+    )

@@ -15,7 +15,7 @@ from configs.risk_config import DEFAULT_RISK_SETTINGS
 from configs.trading_config import DEFAULT_TRADING_SETTINGS
 from market.listeners import ListenerConfig
 from strategies.registry import STRATEGY_FACTORIES
-from trading.execution import LiveExecutor, PaperExecutor, TradeExecutor
+from trading.execution import LiveExecutor, PaperExecutor, SwitchableExecutor, TradeExecutor
 from trading.instances import (
     BotInstance,
     default_instance_from_legacy_configs,
@@ -80,7 +80,13 @@ def build_executor(*, live: bool) -> TradeExecutor:
 
     credentials = load_credentials(".env")
     client = build_client(credentials)
-    return LiveExecutor(client, DEFAULT_TRADING_SETTINGS.max_live_trade_usd)
+    live_executor = LiveExecutor(client, DEFAULT_TRADING_SETTINGS.max_live_trade_usd)
+    # Wrapped even when DEFAULT_RISK_SETTINGS.switch_to_paper_after_losses
+    # is off -- trading/funds::LiveLossGuard (constructed by bot/
+    # supervisor.py) is what decides whether to ever call trip_to_paper(),
+    # this just makes the escape hatch available
+    # whenever real money is actually at risk (never when paper).
+    return SwitchableExecutor(live_executor, PaperExecutor())
 
 
 def resolve_instances(args: argparse.Namespace) -> list[BotInstance]:

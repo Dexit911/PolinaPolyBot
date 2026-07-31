@@ -14,10 +14,14 @@ martingale sizer's bookkeeping about its own bet) needs the same answer,
 and so does the shared trading/funds::PortfolioBank -- this is one of
 the two places (the other is bot/settlement.py's own immediate-resolution
 path) where a trade's realized P&L becomes official and gets recorded
-into it. strategy/market_key/bank are all optional so a caller that
-doesn't have a live bot context yet can still fix up the ledger alone;
-pass all three, as bot/runner.py does, to keep the strategy's own state
-and the shared bank caught up too.
+into it. trading/funds::LiveLossGuard is the same idea again: a real-
+money loss that was still pending at settle_session() time must still
+count toward it once Gamma actually confirms it here, or a slow Gamma
+settlement would let real-money losses through uncounted indefinitely.
+strategy/market_key/bank/live_loss_guard are all optional so a caller
+that doesn't have a live bot context yet can still fix up the ledger
+alone; pass all of them, as bot/runner.py does, to keep the strategy's
+own state, the shared bank, and the live-loss streak all caught up too.
 
 With multiple bots sharing one ledger (see trading/instances.py), a
 pending record only gets retried by the bot it actually belongs to:
@@ -41,7 +45,7 @@ from pathlib import Path
 from bot.logging_setup import log_trade_event
 from configs.market_config import get_market_config
 from strategies.base import BaseStrategy
-from trading.funds import PortfolioBank
+from trading.funds import LiveLossGuard, PortfolioBank
 from trading.outcome_resolution import resolve_session_outcome
 from trading.trade_history import (
     DEFAULT_TRADE_HISTORY_PATH,
@@ -86,6 +90,7 @@ async def retry_pending_resolutions(
     strategy: BaseStrategy | None = None,
     market_key: str | None = None,
     bank: PortfolioBank | None = None,
+    live_loss_guard: LiveLossGuard | None = None,
     path: Path = DEFAULT_TRADE_HISTORY_PATH,
 ) -> None:
     """Re-check Gamma for every still-pending session belonging to this
@@ -148,6 +153,8 @@ async def retry_pending_resolutions(
             )
         if bank is not None and profit_usd is not None:
             bank.record_realized_pnl(profit_usd)
+        if live_loss_guard is not None:
+            live_loss_guard.record_session(won)
         note = strategy.on_session_resolved(
             traded=True,
             won=won,

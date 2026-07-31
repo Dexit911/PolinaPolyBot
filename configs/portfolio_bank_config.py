@@ -11,5 +11,5 @@ from decimal import Decimal
 from trading.funds import PortfolioBankSettings
 
 DEFAULT_PORTFOLIO_BANK_SETTINGS = PortfolioBankSettings(
-    starting_balance_usd=Decimal("400"),
+    starting_balance_usd=Decimal("50"),
 )

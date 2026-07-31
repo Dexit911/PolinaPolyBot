@@ -14,7 +14,7 @@ from decimal import Decimal
 from bot.logging_setup import log_trade_event
 from strategies.base import BaseStrategy
 from strategies.types import Outcome
-from trading.funds import PortfolioBank
+from trading.funds import LiveLossGuard, PortfolioBank
 from trading.outcome_resolution import resolve_session_outcome
 from trading.risk_rules import update_risk_state_after_session
 from trading.risk_state import RiskState
@@ -32,6 +32,7 @@ async def settle_session(
     bot_id: str,
     strategy_key: str | None,
     market_key: str,
+    live_loss_guard: LiveLossGuard | None = None,
 ) -> None:
     """Resolve the session that just ended and fan the result out to this
     bot's risk state, the shared bank, the persisted ledger, and the
@@ -55,6 +56,12 @@ async def settle_session(
     won, profit_usd = _resolve_trade_result(session_state, resolved_outcome)
     if profit_usd is not None:
         bank.record_realized_pnl(profit_usd)
+
+    # Process-wide, not this bot's own risk_state -- see trading/funds::
+    # LiveLossGuard. A no-op when the setting is off or the process isn't
+    # running live to begin with.
+    if live_loss_guard is not None:
+        live_loss_guard.record_session(won)
 
     _record_session_history(
         trade_history=trade_history,
@@ -155,5 +162,6 @@ def _record_session_history(
             strategy_key=strategy_key,
             market_key=market_key,
             record_id=record_id,
+            entered_at_ms=entry.entered_at_ms,
         )
     )

@@ -25,12 +25,12 @@ class EntryContext:
     # consumer, and already skips itself when this is unavailable.
     price_difference: Decimal | None
     entered_at_ms: int
-    # The ask price observed at decision time (bot/session/execute_signal.py::
-    # _ask_price_for_outcome) and stake -- not necessarily the exact fill
-    # price, since orders are FOK market orders with no ceiling (see
-    # strategies/polina.py::PolinaSettings.buy_slippage) and can fill
-    # anywhere at or above this. Close enough for the win/loss P&L estimate
-    # in trading/trade_history.py.
+    # For a live fill, the actual price Polymarket reports back (see
+    # trading/execution.py::LiveExecutor._extract_actual_price) -- the exact
+    # per-share cost the exchange charged. Falls back to the pre-trade ask
+    # snapshot (bot/session/execute_signal.py::_ask_price_for_outcome) only
+    # when there's no real fill to read back from, i.e. paper trades, where
+    # it's a simulated estimate rather than something a real book confirmed.
     entry_price: Decimal
     amount_usd: Decimal
 

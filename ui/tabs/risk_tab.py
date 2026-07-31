@@ -51,6 +51,7 @@ from ui.tabs._widgets import (
     parse_decimal,
     parse_int,
     parse_optional_decimal,
+    parse_optional_int,
 )
 
 
@@ -69,27 +70,32 @@ class RiskTab(ttk.Frame):
 
         self._min_balance = labeled_entry(self, 1, t("Min wallet balance (USD, blank = off)"))
         self._max_balance = labeled_entry(self, 2, t("Max wallet balance (USD, blank = off)"))
+        self._switch_to_paper_after_losses = labeled_entry(
+            self,
+            3,
+            t("Switch to paper after N real-money losses in a row (blank = off)"),
+        )
 
         trading_limits = ttk.LabelFrame(self, text=t("Trading limits"))
-        trading_limits.grid(row=3, column=0, columnspan=2, sticky="w", pady=(10, 4))
+        trading_limits.grid(row=4, column=0, columnspan=2, sticky="w", pady=(10, 4))
         self._max_trades_per_session = labeled_entry(
             trading_limits, 0, t("Max trades per session")
         )
         self._max_live_trade_usd = labeled_entry(trading_limits, 1, t("Max live trade (USD)"))
 
         portfolio_bank = ttk.LabelFrame(self, text=t("Portfolio bank"))
-        portfolio_bank.grid(row=4, column=0, columnspan=2, sticky="w", pady=(10, 4))
+        portfolio_bank.grid(row=5, column=0, columnspan=2, sticky="w", pady=(10, 4))
         self._bank_starting_balance = labeled_entry(
             portfolio_bank, 0, t("Starting balance (USD)")
         )
 
         ttk.Button(self, text=t("Save"), command=self._on_save).grid(
-            row=5, column=0, sticky="w", padx=6, pady=(10, 3)
+            row=6, column=0, sticky="w", padx=6, pady=(10, 3)
         )
         ttk.Button(self, text=t("Reload from file"), command=self.reload).grid(
-            row=5, column=1, sticky="w", padx=6, pady=(10, 3)
+            row=6, column=1, sticky="w", padx=6, pady=(10, 3)
         )
-        self._status = StatusLabel(self, row=6)
+        self._status = StatusLabel(self, row=7)
 
     def reload(self) -> None:
         try:
@@ -104,6 +110,11 @@ class RiskTab(ttk.Frame):
         self._min_balance.insert(0, decimal_to_entry_text(settings.min_wallet_balance_usd))
         self._max_balance.delete(0, "end")
         self._max_balance.insert(0, decimal_to_entry_text(settings.max_wallet_balance_usd))
+        self._switch_to_paper_after_losses.delete(0, "end")
+        if settings.switch_to_paper_after_losses is not None:
+            self._switch_to_paper_after_losses.insert(
+                0, str(settings.switch_to_paper_after_losses)
+            )
         self._current_max_consecutive_losses = settings.max_consecutive_losses
 
         try:
@@ -148,6 +159,10 @@ class RiskTab(ttk.Frame):
                     self._max_balance.get(), t("Max wallet balance")
                 ),
                 max_consecutive_losses=self._current_max_consecutive_losses,
+                switch_to_paper_after_losses=parse_optional_int(
+                    self._switch_to_paper_after_losses.get(),
+                    t("Switch to paper after N losses"),
+                ),
             )
             trading_settings = TradingSettings(
                 max_trades_per_session=parse_int(

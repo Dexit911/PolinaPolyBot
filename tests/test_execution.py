@@ -20,7 +20,7 @@ from py_clob_client_v2.exceptions import PolyApiException, PolyException
 
 from strategies.result import OrderIntent
 from strategies.types import Outcome, OrderSide, TimeInForce
-from trading.execution import LiveExecutor
+from trading.execution import ExecutionResult, LiveExecutor, PaperExecutor, SwitchableExecutor
 
 
 def async_test(fn):
@@ -133,6 +133,52 @@ def test_success_false_for_non_dict_response():
     assert LiveExecutor._response_indicates_success(None) is False
 
 
+# ----------------------------------------------------------- _extract_actual_price
+
+
+def test_extract_actual_price_buy_is_making_over_taking():
+    """BUY: makingAmount is USDC paid, takingAmount is shares received --
+    price per share is USDC/shares.
+    """
+    order = _order()
+    response = {"makingAmount": "6000000", "takingAmount": "10000000"}
+    assert LiveExecutor._extract_actual_price(order, response) == Decimal("0.6")
+
+
+def test_extract_actual_price_sell_is_taking_over_making():
+    """SELL: makingAmount is shares given, takingAmount is USDC received --
+    price per share is USDC/shares, i.e. taking/making here.
+    """
+    order = OrderIntent(
+        outcome=Outcome.UP,
+        side=OrderSide.SELL,
+        token_id="123",
+        amount_usd=Decimal("10"),
+        limit_price=Decimal("0.5"),
+        time_in_force=TimeInForce.FOK,
+    )
+    response = {"makingAmount": "10000000", "takingAmount": "6000000"}
+    assert LiveExecutor._extract_actual_price(order, response) == Decimal("0.6")
+
+
+def test_extract_actual_price_none_when_response_is_none():
+    assert LiveExecutor._extract_actual_price(_order(), None) is None
+
+
+def test_extract_actual_price_none_when_amounts_missing():
+    assert LiveExecutor._extract_actual_price(_order(), {"other": "1"}) is None
+
+
+def test_extract_actual_price_none_when_amounts_unparseable():
+    response = {"makingAmount": "not-a-number", "takingAmount": "10000000"}
+    assert LiveExecutor._extract_actual_price(_order(), response) is None
+
+
+def test_extract_actual_price_none_when_denominator_is_zero():
+    response = {"makingAmount": "6000000", "takingAmount": "0"}
+    assert LiveExecutor._extract_actual_price(_order(), response) is None
+
+
 # --------------------------------------------------------------- execute()
 
 
@@ -198,6 +244,40 @@ async def test_execute_places_order_and_reports_success_on_fill():
 
 
 @async_test
+async def test_execute_reports_actual_price_from_fill_amounts():
+    """The recorded entry price must come from what the exchange actually
+    filled, not the pre-trade snapshot ask -- that's the whole point of
+    reading makingAmount/takingAmount back off the response.
+    """
+    client = _FakeClient(
+        balance_response={"balance": "50000000"},
+        order_response={
+            "transactionsHashes": ["0xdeadbeef"],
+            "makingAmount": "6000000",
+            "takingAmount": "10000000",
+        },
+    )
+    executor = LiveExecutor(client, max_live_trade_usd=Decimal("100"))
+
+    result = await executor.execute(_order(amount_usd="10"))
+
+    assert result.actual_price == Decimal("0.6")
+
+
+@async_test
+async def test_execute_actual_price_none_on_rejection():
+    client = _FakeClient(
+        balance_response={"balance": "50000000"},
+        order_response={"error": "order rejected by exchange"},
+    )
+    executor = LiveExecutor(client, max_live_trade_usd=Decimal("100"))
+
+    result = await executor.execute(_order(amount_usd="10"))
+
+    assert result.actual_price is None
+
+
+@async_test
 async def test_execute_reports_failure_when_order_response_indicates_rejection():
     client = _FakeClient(
         balance_response={"balance": "50000000"},
@@ -244,3 +324,91 @@ async def test_get_balance_usd_returns_none_on_api_failure():
     executor = LiveExecutor(client, max_live_trade_usd=Decimal("100"))
 
     assert await executor.get_balance_usd() is None
+
+
+# ------------------------------------------------------------ SwitchableExecutor
+
+
+class _RecordingExecutor:
+    """Stands in for either side of a SwitchableExecutor -- records every
+    execute() call so tests can assert which one actually ran.
+    """
+
+    def __init__(self, *, balance: Decimal | None = None) -> None:
+        self.executed: list[OrderIntent] = []
+        self._balance = balance
+
+    async def execute(self, order: OrderIntent) -> ExecutionResult:
+        self.executed.append(order)
+        return ExecutionResult(success=True, reason="ok")
+
+    async def get_balance_usd(self) -> Decimal | None:
+        return self._balance
+
+
+@async_test
+async def test_switchable_executor_starts_live():
+    live = _RecordingExecutor(balance=Decimal("50"))
+    paper = _RecordingExecutor(balance=None)
+    switchable = SwitchableExecutor(live, paper)
+
+    assert switchable.is_live
+    await switchable.execute(_order())
+    assert live.executed and not paper.executed
+    assert await switchable.get_balance_usd() == Decimal("50")
+
+
+@async_test
+async def test_switchable_executor_trip_to_paper_switches_delegate():
+    live = _RecordingExecutor(balance=Decimal("50"))
+    paper = _RecordingExecutor(balance=None)
+    switchable = SwitchableExecutor(live, paper)
+
+    switchable.trip_to_paper("3 consecutive losses")
+
+    assert not switchable.is_live
+    await switchable.execute(_order())
+    assert paper.executed and not live.executed
+    assert await switchable.get_balance_usd() is None
+
+
+@async_test
+async def test_switchable_executor_trip_to_paper_is_permanent():
+    """Once tripped there's no going back for the rest of the run -- a
+    second trip_to_paper() call must stay a no-op, not somehow re-arm.
+    """
+    live = _RecordingExecutor()
+    paper = _RecordingExecutor()
+    switchable = SwitchableExecutor(live, paper)
+
+    switchable.trip_to_paper("first trip")
+    switchable.trip_to_paper("second trip")
+
+    assert not switchable.is_live
+    await switchable.execute(_order())
+    assert paper.executed and not live.executed
+
+
+@async_test
+async def test_switchable_executor_delegates_real_live_executor():
+    """End-to-end with an actual LiveExecutor/PaperExecutor pair, not just
+    fakes -- confirms SwitchableExecutor is a drop-in TradeExecutor.
+    """
+    client = _FakeClient(
+        balance_response={"balance": "50000000"},
+        order_response={"transactionsHashes": ["0xdeadbeef"]},
+    )
+    switchable = SwitchableExecutor(
+        LiveExecutor(client, max_live_trade_usd=Decimal("100")), PaperExecutor()
+    )
+
+    result = await switchable.execute(_order(amount_usd="10"))
+    assert result.success
+    assert client.call_log == ["get_balance_allowance", "create_and_post_market_order"]
+
+    switchable.trip_to_paper("test")
+    result = await switchable.execute(_order(amount_usd="10"))
+    assert result.success
+    assert "Paper trade accepted" in result.reason
+    # No further calls reached the real client after tripping.
+    assert client.call_log == ["get_balance_allowance", "create_and_post_market_order"]

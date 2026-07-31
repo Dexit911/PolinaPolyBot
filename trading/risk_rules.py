@@ -39,7 +39,9 @@ class RiskSettings:
 
     Set enabled=False to turn off the wallet-based checks. It does not
     affect any bot's own consecutive-loss limit -- that's controlled
-    per-bot by max_consecutive_losses being None (off) or not.
+    per-bot by max_consecutive_losses being None (off) or not. It also
+    does not affect switch_to_paper_after_losses below, which has its own
+    independent None-means-off switch.
     """
 
     enabled: bool
@@ -50,6 +52,16 @@ class RiskSettings:
     max_wallet_balance_usd: Decimal | None = None
     # Default for newly added bots -- see trading/instances.py::BotInstance.
     max_consecutive_losses: int | None = None
+    # Optional, off by default. Once this many consecutive REAL-MONEY
+    # trades lose in a row (across the whole process -- every bot shares
+    # one wallet/executor), stop placing real orders and fall back to
+    # paper trading for the rest of the run instead of continuing to risk
+    # real money. Global rather than per-bot, since the switch it triggers
+    # (trading/funds::LiveLossGuard, trading/execution.py::
+    # SwitchableExecutor) swaps the one executor every bot shares -- unlike
+    # max_consecutive_losses above, which only ever stops that one bot
+    # from starting new sessions.
+    switch_to_paper_after_losses: int | None = None
 
     def __post_init__(self) -> None:
         if self.min_wallet_balance_usd is not None and self.min_wallet_balance_usd < 0:
@@ -69,6 +81,12 @@ class RiskSettings:
 
         if self.max_consecutive_losses is not None and self.max_consecutive_losses <= 0:
             raise ValueError("max_consecutive_losses must be greater than 0")
+
+        if (
+            self.switch_to_paper_after_losses is not None
+            and self.switch_to_paper_after_losses <= 0
+        ):
+            raise ValueError("switch_to_paper_after_losses must be greater than 0")
 
 
 @dataclass(frozen=True, slots=True)

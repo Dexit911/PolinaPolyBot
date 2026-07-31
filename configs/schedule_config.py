@@ -15,7 +15,7 @@ from datetime import time
 from trading.schedule import ScheduleConfig, ScheduleMode, TimeWindow, Weekday
 
 DEFAULT_SCHEDULE_CONFIG = ScheduleConfig(
-    enabled=True,
+    enabled=False,
     mode=ScheduleMode.WHITELIST,
     windows=(
         TimeWindow(

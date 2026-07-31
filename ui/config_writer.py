@@ -65,6 +65,7 @@ DEFAULT_RISK_SETTINGS = RiskSettings(
     min_wallet_balance_usd={render_literal(settings.min_wallet_balance_usd)},
     max_wallet_balance_usd={render_literal(settings.max_wallet_balance_usd)},
     max_consecutive_losses={render_literal(settings.max_consecutive_losses)},
+    switch_to_paper_after_losses={render_literal(settings.switch_to_paper_after_losses)},
 )
 '''
 

@@ -155,7 +155,16 @@ async def execute_trade_signal(
                 snapshot.price_difference if snapshot.has_price_difference else None
             ),
             entered_at_ms=snapshot.captured_at_ms,
-            entry_price=entry_ask_price,
+            # The real fill price Polymarket reports beats the pre-trade ask
+            # snapshot whenever a live order's response carried one (see
+            # TradeExecutor.execute/LiveExecutor._extract_actual_price) --
+            # PaperExecutor never sets it, so paper trades keep using the
+            # snapshot ask as their only estimate.
+            entry_price=(
+                execution_result.actual_price
+                if execution_result.actual_price is not None
+                else entry_ask_price
+            ),
             amount_usd=order.amount_usd,
         )
 

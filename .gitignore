@@ -22,6 +22,14 @@ trade_history_debug.txt
 # -- large (1GB+ parquet cache) and regenerable by re-running the pipeline,
 # not source.
 data_analysis/telonex_data/
+# Same idea for the Binance/HF-dataset pipelines (download_binance_prices.py,
+# download_hf_dataset.py) and the smart_money websocket capture logs --
+# regenerable/runtime-captured data, not source.
+data_analysis/binance_data/
+data_analysis/hf_data/
+data_analysis/smart_money/raw_log/
+data_analysis/smart_money/trades_log/
+data_analysis/_matched_tmp.json
 # Distribution / packaging
 .Python
 build/
