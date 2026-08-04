@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import logging
 from decimal import Decimal
 
 import bot.settlement as settlement_module
+from bot.logging_setup import TRADE_LOGGER_NAME
 from bot.settlement import settle_session
 from strategies.types import Outcome
 from trading.execution import PaperExecutor, SwitchableExecutor
@@ -22,6 +24,15 @@ from trading.funds import LiveLossGuard, PortfolioBank
 from trading.risk_state import RiskState
 from trading.session_state import SessionState
 from trading.trade_history import TradeHistory
+
+
+class _CaptureHandler(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
 
 
 def async_test(fn):
@@ -56,7 +67,7 @@ def _traded_session_state(*, amount_usd: str = "5", entry_price: str = "0.5") ->
     return session_state
 
 
-async def _settle(session_state, *, resolved_outcome, live_loss_guard):
+async def _settle(session_state, *, resolved_outcome, live_loss_guard, is_live=False):
     async def _fake_resolve(**kwargs):
         return resolved_outcome
 
@@ -73,6 +84,7 @@ async def _settle(session_state, *, resolved_outcome, live_loss_guard):
             strategy_key="polina",
             market_key="btc-5m",
             live_loss_guard=live_loss_guard,
+            is_live=is_live,
         )
     finally:
         settlement_module.resolve_session_outcome = original
@@ -118,3 +130,66 @@ async def test_settle_session_ignores_untraded_sessions():
     await _settle(session_state, resolved_outcome=None, live_loss_guard=guard)
 
     assert executor.is_live
+
+
+def _capture_trade_records() -> _CaptureHandler:
+    parent = logging.getLogger(TRADE_LOGGER_NAME)
+    parent.setLevel(logging.INFO)
+    parent.propagate = False
+    handler = _CaptureHandler()
+    parent.addHandler(handler)
+    return handler
+
+
+def _remove(handler: logging.Handler) -> None:
+    logging.getLogger(TRADE_LOGGER_NAME).removeHandler(handler)
+
+
+@async_test
+async def test_settle_session_emits_session_resolved_with_is_live_tag():
+    """notifications/handler.py only notifies session_resolved when
+    is_live=True -- this is what settle_session must set correctly from
+    the caller's is_live argument (see bot/runner.py::_is_live).
+    """
+    handler = _capture_trade_records()
+    try:
+        session_state = _traded_session_state(amount_usd="10", entry_price="0.5")
+        # Held UP, resolved UP -- a win.
+        await _settle(
+            session_state, resolved_outcome=Outcome.UP, live_loss_guard=None, is_live=True
+        )
+        resolved = [r for r in handler.records if r.event == "trade_resolved"]
+        assert len(resolved) == 1
+        record = resolved[0]
+        assert record.is_live is True
+        assert record.won is True
+        assert record.market_slug == "btc-updown-test"
+        assert record.outcome_held == "up"
+        assert record.resolved_outcome == "up"
+        assert record.profit_usd == "10"
+    finally:
+        _remove(handler)
+
+
+@async_test
+async def test_settle_session_defaults_is_live_to_false():
+    handler = _capture_trade_records()
+    try:
+        session_state = _traded_session_state()
+        await _settle(session_state, resolved_outcome=Outcome.DOWN, live_loss_guard=None)
+        (record,) = [r for r in handler.records if r.event == "trade_resolved"]
+        assert record.is_live is False
+        assert record.won is False
+    finally:
+        _remove(handler)
+
+
+@async_test
+async def test_settle_session_no_session_resolved_event_when_untraded():
+    handler = _capture_trade_records()
+    try:
+        session_state = SessionState(market_slug="btc-updown-test")  # never traded
+        await _settle(session_state, resolved_outcome=None, live_loss_guard=None, is_live=True)
+        assert [r for r in handler.records if r.event == "trade_resolved"] == []
+    finally:
+        _remove(handler)

@@ -42,6 +42,18 @@ from trading.trade_history import TradeHistory
 logger = logging.getLogger(__name__)
 
 
+def _is_live(executor: TradeExecutor) -> bool:
+    """Whether `executor` is currently placing real orders.
+
+    Duck-typed (not an isinstance check against trading.execution) so this
+    stays correct if a future executor variant adds is_live too. Checked
+    fresh at each call site rather than cached, since a SwitchableExecutor
+    can flip live->paper mid-run (trading/funds::LiveLossGuard) and this
+    must reflect that flip immediately, not the state at loop start.
+    """
+    return getattr(executor, "is_live", False)
+
+
 async def run_bot_loop(
     *,
     market_key: str,
@@ -225,6 +237,7 @@ async def run_bot_loop(
             market_key=market_key,
             bank=bank,
             live_loss_guard=live_loss_guard,
+            is_live=_is_live(executor),
         )
 
         # Patches any catalog entry a missed RTDS anchor capture left as
@@ -298,6 +311,7 @@ async def run_bot_loop(
                 strategy_key=strategy_key,
                 market_key=market_key,
                 live_loss_guard=live_loss_guard,
+                is_live=_is_live(executor),
             )
 
             # Give up the shared trading slot once this bot's own cycle is

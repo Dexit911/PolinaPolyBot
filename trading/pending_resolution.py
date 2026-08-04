@@ -92,6 +92,7 @@ async def retry_pending_resolutions(
     bank: PortfolioBank | None = None,
     live_loss_guard: LiveLossGuard | None = None,
     path: Path = DEFAULT_TRADE_HISTORY_PATH,
+    is_live: bool = False,
 ) -> None:
     """Re-check Gamma for every still-pending session belonging to this
     bot; fix up any that have since resolved. No network calls at all if
@@ -101,6 +102,10 @@ async def retry_pending_resolutions(
     shared default" shape trading/trade_history.py's own TradeHistory.add()
     already has, so a caller working with an in-memory-only TradeHistory
     (e.g. a test) never silently rewrites the real ledger file.
+
+    is_live only tags the trade_resolved log event below (see
+    notifications/handler.py) -- same purpose as bot/settlement.py's own
+    is_live parameter, for the sibling "resolved immediately" path.
     """
     for record in pending_records(trade_history):
         if not _belongs_to_this_bot(record, bot_id=bot_id, market_key=market_key):
@@ -150,6 +155,19 @@ async def retry_pending_resolutions(
         if won is not None and record.entry_price is not None and record.amount_usd is not None:
             profit_usd = compute_pnl_usd(
                 entry_price=record.entry_price, amount_usd=record.amount_usd, won=won
+            )
+        if won is not None:
+            log_trade_event(
+                f"Trade resolved: {'WON' if won else 'LOST'} {market_slug}",
+                event="trade_resolved",
+                is_live=is_live,
+                won=won,
+                market_slug=market_slug,
+                outcome_held=(
+                    record.outcome_held.value if record.outcome_held is not None else None
+                ),
+                resolved_outcome=resolved.value,
+                profit_usd=str(profit_usd) if profit_usd is not None else None,
             )
         if bank is not None and profit_usd is not None:
             bank.record_realized_pnl(profit_usd)

@@ -6,7 +6,7 @@ import logging
 
 from auth.clob_client import build_client
 from auth.credentials import load_credentials
-from bot.logging_setup import configure_logging, log_trade_event
+from bot.logging_setup import TRADE_LOGGER_NAME, configure_logging, log_trade_event
 from bot.process_lock import BotAlreadyRunningError, ProcessLock
 from bot.supervisor import run_all_bots
 from configs.market_config import MARKET_CONFIGS
@@ -14,6 +14,9 @@ from configs.portfolio_bank_config import DEFAULT_PORTFOLIO_BANK_SETTINGS
 from configs.risk_config import DEFAULT_RISK_SETTINGS
 from configs.trading_config import DEFAULT_TRADING_SETTINGS
 from market.listeners import ListenerConfig
+from notifications.config import load_telegram_settings
+from notifications.handler import TelegramLogHandler
+from notifications.telegram_notifier import TelegramNotifier
 from strategies.registry import STRATEGY_FACTORIES
 from trading.execution import LiveExecutor, PaperExecutor, SwitchableExecutor, TradeExecutor
 from trading.instances import (
@@ -89,6 +92,25 @@ def build_executor(*, live: bool) -> TradeExecutor:
     return SwitchableExecutor(live_executor, PaperExecutor())
 
 
+def setup_telegram_notifications() -> TelegramNotifier | None:
+    """Start the Telegram notifier and attach it to the trade log, if
+    TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID are set in .env. None (feature off,
+    not an error) otherwise -- see notifications/config.py.
+
+    Attaching a logging.Handler to TRADE_LOGGER_NAME is the exact extension
+    point bot/logging_setup.py's own docstring describes for a future
+    subscriber; nothing else about how bots run changes because of this.
+    """
+    telegram_settings = load_telegram_settings()
+    if telegram_settings is None:
+        return None
+
+    notifier = TelegramNotifier(telegram_settings)
+    notifier.start()
+    logging.getLogger(TRADE_LOGGER_NAME).addHandler(TelegramLogHandler(notifier))
+    return notifier
+
+
 def resolve_instances(args: argparse.Namespace) -> list[BotInstance]:
     """One code path for 1..N bots: a --market/--strategy CLI override
     synthesizes a single instance and runs it through the exact same
@@ -119,6 +141,7 @@ async def main() -> None:
     """
     args = parse_args()
     configure_logging()
+    telegram_notifier = setup_telegram_notifications()
 
     # Must happen before anything touches trade_history -- see
     # bot/process_lock.py for why a second concurrent instance is
@@ -155,6 +178,8 @@ async def main() -> None:
             retry_seconds=args.retry_seconds,
         )
     finally:
+        if telegram_notifier is not None:
+            telegram_notifier.stop()
         lock.release()
 
 
