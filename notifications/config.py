@@ -1,40 +1,34 @@
-"""Telegram settings, loaded from .env -- same file/mechanism auth/
-credentials.py uses for exchange API creds, but optional rather than
-required: a missing/incomplete .env just means notifications stay off,
-never a startup failure (unlike load_credentials(), which is only called
-for --live and must fail fast on bad creds).
+"""Telegram settings.
+
+The actual values live in configs/telegram_config.py::
+DEFAULT_TELEGRAM_SETTINGS -- same shape as trading/risk_rules.py::
+RiskSettings vs configs/risk_config.py::DEFAULT_RISK_SETTINGS: the
+dataclass lives with the feature it configures, the UI-editable instance
+lives in configs/. `enabled` is the only field ui/tabs/risk_tab.py exposes
+a checkbox for -- bot_token/chat_id are edited by hand directly in
+configs/telegram_config.py, not through the UI (see that file's own
+docstring for why: a Telegram bot token isn't the kind of thing worth a
+text-entry round-trip through a Tk form).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-import os
-from pathlib import Path
-
-from dotenv import load_dotenv
 
 
 @dataclass(frozen=True, slots=True)
 class TelegramSettings:
+    enabled: bool
     bot_token: str
     chat_id: str
 
 
-def load_telegram_settings(env_path: str | Path = ".env") -> TelegramSettings | None:
-    """None if .env is missing or doesn't set both TELEGRAM_BOT_TOKEN and
-    TELEGRAM_CHAT_ID -- callers treat that as "feature off", not an error.
-
-    Loads .env itself (like auth/credentials.py does) rather than assuming
-    it's already loaded -- paper-mode runs never call load_credentials(),
-    so .env may not have been read into the process yet.
+def resolve_telegram_settings(settings: TelegramSettings) -> TelegramSettings | None:
+    """None (feature off, never an error) if disabled or incompletely
+    configured -- callers (main.py) treat that as "don't start the
+    notifier," the same "optional, off by default" contract this always
+    had back when the values came from .env.
     """
-    path = Path(env_path)
-    if path.exists():
-        load_dotenv(dotenv_path=path, override=True)
-
-    bot_token = os.getenv("TELEGRAM_BOT_TOKEN")
-    chat_id = os.getenv("TELEGRAM_CHAT_ID")
-    if not bot_token or not chat_id:
+    if not settings.enabled or not settings.bot_token or not settings.chat_id:
         return None
-
-    return TelegramSettings(bot_token=bot_token, chat_id=chat_id)
+    return settings

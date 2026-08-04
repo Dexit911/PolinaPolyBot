@@ -15,7 +15,7 @@ from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
-from notifications.config import TelegramSettings, load_telegram_settings
+from notifications.config import TelegramSettings, resolve_telegram_settings
 from notifications.handler import TelegramLogHandler
 from notifications.ledger_watcher import (
     _format_resolved_trade,
@@ -88,27 +88,24 @@ def _resolved(
 # ---- config.py -------------------------------------------------------
 
 
-def test_load_telegram_settings_missing_env_returns_none(tmp_path):
-    assert load_telegram_settings(tmp_path / "does-not-exist.env") is None
+def test_resolve_telegram_settings_disabled_returns_none():
+    settings = TelegramSettings(enabled=False, bot_token="abc123", chat_id="999")
+    assert resolve_telegram_settings(settings) is None
 
 
-def test_load_telegram_settings_incomplete_env_returns_none(tmp_path, monkeypatch):
-    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
-    monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)
-    env_path = tmp_path / ".env"
-    env_path.write_text("TELEGRAM_BOT_TOKEN=abc123\n", encoding="utf-8")
-    assert load_telegram_settings(env_path) is None
+def test_resolve_telegram_settings_missing_bot_token_returns_none():
+    settings = TelegramSettings(enabled=True, bot_token="", chat_id="999")
+    assert resolve_telegram_settings(settings) is None
 
 
-def test_load_telegram_settings_reads_both_values(tmp_path, monkeypatch):
-    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
-    monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)
-    env_path = tmp_path / ".env"
-    env_path.write_text(
-        "TELEGRAM_BOT_TOKEN=abc123\nTELEGRAM_CHAT_ID=999\n", encoding="utf-8"
-    )
-    settings = load_telegram_settings(env_path)
-    assert settings == TelegramSettings(bot_token="abc123", chat_id="999")
+def test_resolve_telegram_settings_missing_chat_id_returns_none():
+    settings = TelegramSettings(enabled=True, bot_token="abc123", chat_id="")
+    assert resolve_telegram_settings(settings) is None
+
+
+def test_resolve_telegram_settings_enabled_and_complete_returns_settings():
+    settings = TelegramSettings(enabled=True, bot_token="abc123", chat_id="999")
+    assert resolve_telegram_settings(settings) is settings
 
 
 # ---- handler.py (live_trading_disabled only -- win/loss is ledger_watcher's job)
@@ -385,7 +382,7 @@ def test_notifier_delivers_queued_messages_in_order(monkeypatch):
     sent: list[str] = []
     monkeypatch.setattr(TelegramNotifier, "_send", lambda self, text: sent.append(text))
 
-    notifier = TelegramNotifier(TelegramSettings(bot_token="t", chat_id="1"))
+    notifier = TelegramNotifier(TelegramSettings(enabled=True, bot_token="t", chat_id="1"))
     notifier.start()
     try:
         notifier.notify("first")
@@ -401,7 +398,7 @@ def test_notifier_drops_messages_past_queue_capacity(monkeypatch):
     started = time.monotonic()
     monkeypatch.setattr(TelegramNotifier, "_send", lambda self, text: time.sleep(0.05))
 
-    notifier = TelegramNotifier(TelegramSettings(bot_token="t", chat_id="1"), queue_maxsize=1)
+    notifier = TelegramNotifier(TelegramSettings(enabled=True, bot_token="t", chat_id="1"), queue_maxsize=1)
     notifier.start()
     try:
         for _ in range(20):
@@ -413,5 +410,5 @@ def test_notifier_drops_messages_past_queue_capacity(monkeypatch):
 
 
 def test_notifier_stop_without_start_is_a_noop():
-    notifier = TelegramNotifier(TelegramSettings(bot_token="t", chat_id="1"))
+    notifier = TelegramNotifier(TelegramSettings(enabled=True, bot_token="t", chat_id="1"))
     notifier.stop()

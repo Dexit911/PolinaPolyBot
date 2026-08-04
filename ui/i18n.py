@@ -60,6 +60,11 @@ RU: dict[str, str] = {
     "Could not load configs/trading_config.py: {exc}": (
         "Не удалось загрузить configs/trading_config.py: {exc}"
     ),
+    "Telegram notifications": "Уведомления в Telegram",
+    "Send Telegram notifications": "Отправлять уведомления в Telegram",
+    "Could not load configs/telegram_config.py: {exc}": (
+        "Не удалось загрузить configs/telegram_config.py: {exc}"
+    ),
 
     # --- schedule tab ---
     "Weekly": "Еженедельно",

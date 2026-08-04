@@ -95,11 +95,18 @@ not coordinated across process boundaries.
   through an open martingale recovery, since interrupting one mid-cycle would lock in its losses).
   `bank.py::PortfolioBank` is the shared, simulated bankroll every bot's bet sizing draws from.
   `live_loss_guard.py::LiveLossGuard` is the process-wide real-money circuit breaker: optional
-  (`RiskSettings.switch_to_paper_after_losses`, `None` = off), fed each session's resolved win/loss via
-  `record_session()` from both `bot/settlement.py` (immediate Gamma resolution) and `trading/pending_
-  resolution.py` (a resolution that was still pending at settlement time) — losses that would otherwise be
-  missed entirely if only the immediate path counted. Once the configured number of consecutive real-money
-  losses is reached, it calls `trading/execution.py::SwitchableExecutor.trip_to_paper()`, which permanently
+  (`RiskSettings.switch_to_paper_after_losses`, `None` = off), fed by two signals, both keyed by
+  `session_id` (a session's `market_slug`) so the same loss can never be double-counted regardless of which
+  arrives first: `record_session()`, the one *authoritative* source — Gamma-confirmed win/loss, from both
+  `bot/settlement.py` (immediate resolution) and `trading/pending_resolution.py` (a resolution that was
+  still pending at settlement time), and the only one that can reset the streak on a win — and
+  `record_fast_loss()`, an early-warning signal fed by `bot/runner.py` from `trading/outcome_catalog/`'s
+  RTDS-derived outcome for the window that just ended (available in seconds, not Gamma's multi-minute lag).
+  Deliberately asymmetric: RTDS can only push the streak toward tripping *sooner* on an apparent loss, never
+  reset it or skip a real Gamma-confirmed loss — the realistic disagreement case (Polymarket doing a
+  manual/dispute override RTDS's raw price read can't see) can only make this trip a little early, never
+  fail to trip on a real one. Once the configured number of consecutive real-money losses is reached (by
+  either signal), it calls `trading/execution.py::SwitchableExecutor.trip_to_paper()`, which permanently
   swaps the one executor every bot shares from live to paper for the rest of the run (see "Execution
   boundary" below) — no restart needed, and no way back to live without one.
 - **`bot/logging_setup.py::CURRENT_BOT_ID`** (a `ContextVar`, set once per bot task by the supervisor) is
@@ -241,6 +248,31 @@ tree, filterable per bot by that tag (`ui/log_hub.py::extract_bot_id`). UI-facin
 `ui/i18n.py`/`ui/log_translate.py` for Russian translation of trade-log lines (the `[bot_id]` tag is
 preserved through the standard-prefix match, never translated).
 
+### Notifications
+
+`notifications/` is optional (off unless `configs/telegram_config.py::DEFAULT_TELEGRAM_SETTINGS.enabled`)
+and deliberately a pure external layer — nothing in `bot/market/strategies/trading` imports it or knows it
+exists; `main.py` is the only wiring point. Two independent pieces, both started/stopped from `main.py`:
+- **`ledger_watcher.py::watch_trade_history`** — a background asyncio task that polls `trade_history.jsonl`
+  (the same file `bot/settlement.py`/`trading/pending_resolution.py` already write, unchanged, for the
+  Stats tab) for newly-resolved trades, the same read pattern the Tk UI already uses from its own process
+  (see "GUI never touches bot internals" above). Messages are Russian, tagged live vs paper (`💰`/`📝
+  БУМАГА`), include the market's window time span (derived from `configs/market_config.py::MarketConfig.
+  start_ts_for_slug()`), and are resilient to a single bad record — a read or format failure is logged and
+  skipped, never kills the task for the rest of the run.
+- **`handler.py::TelegramLogHandler`** — a `logging.Handler` attached to `logging.getLogger(bot.logging_
+  setup.TRADE_LOGGER_NAME)`, the exact subscriber extension point that logger tree's own docstring
+  describes. Only subscribes to `live_trading_disabled` (`trading/execution.py::SwitchableExecutor.
+  trip_to_paper()`'s event) — an event that already existed before this package did, so listening to it is
+  pure observation, not a hook added for notifications.
+
+`configs/telegram_config.py::DEFAULT_TELEGRAM_SETTINGS` (UI-generated, like every other `configs/*.py`
+singleton) holds `enabled`/`bot_token`/`chat_id`. Only `enabled` has a UI control (a checkbox on the GLOBAL
+Risk tab, `ui/tabs/risk_tab.py` — grouped there since both notified events are risk-adjacent, not because
+it's a wallet/trading-limit setting itself); `bot_token`/`chat_id` are edited by hand directly in that file,
+same as `auth/`'s wallet credentials are edited by hand in `.env` — a bot token isn't the kind of value
+worth a Tk text-entry round-trip.
+
 ### Project layout
 
 | Package | Owns |
@@ -251,9 +283,9 @@ preserved through the standard-prefix match, never translated).
 | `market/` | Live market data: Gamma slug/token lookup, CLOB order books, Chainlink/RTDS price feed (`rtds.py`/`rtds_hub.py`/`price_service.py`), listeners |
 | `strategies/` | Trading logic — turns a `MarketSnapshot` into a `StrategyResult` (trade or not) |
 | `trading/` | Turns a trade signal into an order: session/risk gating, execution, shared-wallet coordination (`funds/`), the multi-bot manifest shape (`instances.py`), and `outcome_catalog/` (self-computed history) |
+| `notifications/` | Optional Telegram notifications — a pure external layer, reads `trade_history.jsonl` and subscribes to the trade log; never imported by `bot/market/strategies/trading` (see "Notifications" below) |
 | `ui/` | Tkinter GUI — roster + per-bot/global tabs, launches the bot as a subprocess, never imports orchestration code directly |
 | `tests/` | Pytest unit tests — no network, no real waiting |
-| `data_analysis/` | Standalone offline analysis scripts (e.g. Telonex dataset pipeline) — not part of the live trading path |
 | `packaging/`, `build_portable.py` | Builds the portable double-click Windows distribution (see docstrings in both — `packaging/launcher.py` is the only PyInstaller-frozen piece; the rest ships as plain, user-editable `.py` under a bundled interpreter) |
 
 ## Known gotchas
@@ -283,9 +315,12 @@ preserved through the standard-prefix match, never translated).
 - **Enabling/disabling or reordering a bot in the roster only takes effect on the next Start** — there's no
   live IPC into a running subprocess to stop or re-prioritize one bot without restarting the whole process.
 - **`LiveLossGuard`'s live→paper trip is permanent for the process's lifetime** — there's no live→paper→live
-  auto-recovery; once tripped, restarting with `--live` is the only way back to real orders. It also only
-  reacts as fast as a session's outcome is actually confirmed by Gamma: near-instant if Gamma has already
-  settled the market by the time `bot/settlement.py::settle_session` checks, but if Gamma is still lagging
-  at that moment, the loss isn't counted until `trading/pending_resolution.py::retry_pending_resolutions`
-  confirms it later — which normally only runs once per session-start attempt (i.e. once per window
-  boundary), not on a tight timer.
+  auto-recovery; once tripped, restarting with `--live` is the only way back to real orders. Its RTDS-derived
+  fast signal (`bot/runner.py`'s `record_fast_loss()`, see "Multi-bot" above) usually reacts within seconds
+  of a window ending, but that's *only the trip itself* — the ledger, Stats tab, and every Telegram
+  notification stay entirely on Gamma's slower clock, since `record_session()` (Gamma-confirmed) is still
+  the only source either of those ever reads. If Gamma is lagging, a loss can trip the guard (via RTDS) long
+  before its own Telegram message or Stats row shows up: near-instant if Gamma has already settled the
+  market by the time `bot/settlement.py::settle_session` checks, but if not, the ledger doesn't get it until
+  `trading/pending_resolution.py::retry_pending_resolutions` confirms it later — which normally only runs
+  once per session-start attempt (i.e. once per window boundary), not on a tight timer.

@@ -1,14 +1,17 @@
 """Risk tab: edits configs/risk_config.py::DEFAULT_RISK_SETTINGS,
-configs/trading_config.py::DEFAULT_TRADING_SETTINGS, and configs/
-portfolio_bank_config.py::DEFAULT_PORTFOLIO_BANK_SETTINGS.
+configs/trading_config.py::DEFAULT_TRADING_SETTINGS, configs/
+portfolio_bank_config.py::DEFAULT_PORTFOLIO_BANK_SETTINGS, and configs/
+telegram_config.py::DEFAULT_TELEGRAM_SETTINGS.
 
-Three separate settings objects on one tab, on purpose -- RiskSettings
+Four separate settings objects on one tab, on purpose -- RiskSettings
 (the wallet-balance circuit breaker), TradingSettings (per-trade/per-
-session caps), and PortfolioBankSettings (the shared bankroll bet sizing
-draws from, trading/funds::PortfolioBank) are different concerns with
-different backend homes; grouping them here is just a UI convenience, not
-a merge of the types. Save writes all three files; each has its own
-independent Save-writer call.
+session caps), PortfolioBankSettings (the shared bankroll bet sizing
+draws from, trading/funds::PortfolioBank), and TelegramSettings
+(notifications/, fittingly here since its two events -- a trade's
+win/loss and the paper-mode trip -- are both risk-adjacent) are different
+concerns with different backend homes; grouping them here is just a UI
+convenience, not a merge of the types. Save writes all four files; each
+has its own independent Save-writer call.
 
 Deliberately does NOT expose RiskSettings.max_consecutive_losses -- that
 field only ever fed trading/instances.py::default_instance_from_legacy_
@@ -18,6 +21,11 @@ every bot actually sets its own in its own Settings tab (ui/tabs/
 bot_tabs.py::BotSettingsTab) and this field never affected any of them.
 Whatever value is already on disk (fine, since this only exists for the
 legacy fallback) is preserved unchanged on Save rather than exposed here.
+
+Likewise does NOT expose TelegramSettings.bot_token/chat_id -- only
+`enabled` is a checkbox here; the token/chat id are edited by hand in
+configs/telegram_config.py (see that file's own docstring for why).
+Preserved unchanged on Save the same way max_consecutive_losses is.
 """
 
 from __future__ import annotations
@@ -30,16 +38,20 @@ from tkinter import ttk
 
 import configs.portfolio_bank_config as portfolio_bank_config_module
 import configs.risk_config as risk_config_module
+import configs.telegram_config as telegram_config_module
 import configs.trading_config as trading_config_module
+from notifications.config import TelegramSettings
 from trading.funds import PortfolioBankSettings
 from trading.risk_rules import RiskSettings
 from trading.settings import TradingSettings
 from ui.config_writer import (
     PORTFOLIO_BANK_CONFIG_PATH,
     RISK_CONFIG_PATH,
+    TELEGRAM_CONFIG_PATH,
     TRADING_CONFIG_PATH,
     render_portfolio_bank_config,
     render_risk_config,
+    render_telegram_config,
     render_trading_config,
     write_config_file,
 )
@@ -60,6 +72,13 @@ class RiskTab(ttk.Frame):
         super().__init__(parent, padding=12)
         self._enabled_var = tk.BooleanVar(value=True)
         self._current_max_consecutive_losses: int | None = None
+        self._telegram_enabled_var = tk.BooleanVar(value=True)
+        # bot_token/chat_id are not editable here (see ui/config_writer.py::
+        # render_telegram_config's own docstring) -- loaded on reload(),
+        # preserved unchanged on save, same pattern as
+        # _current_max_consecutive_losses above.
+        self._current_telegram_bot_token = ""
+        self._current_telegram_chat_id = ""
         self._build()
         self.reload()
 
@@ -89,13 +108,19 @@ class RiskTab(ttk.Frame):
             portfolio_bank, 0, t("Starting balance (USD)")
         )
 
+        telegram = ttk.LabelFrame(self, text=t("Telegram notifications"))
+        telegram.grid(row=6, column=0, columnspan=2, sticky="w", pady=(10, 4))
+        ttk.Checkbutton(
+            telegram, text=t("Send Telegram notifications"), variable=self._telegram_enabled_var
+        ).grid(row=0, column=0, sticky="w", padx=6, pady=3)
+
         ttk.Button(self, text=t("Save"), command=self._on_save).grid(
-            row=6, column=0, sticky="w", padx=6, pady=(10, 3)
+            row=7, column=0, sticky="w", padx=6, pady=(10, 3)
         )
         ttk.Button(self, text=t("Reload from file"), command=self.reload).grid(
-            row=6, column=1, sticky="w", padx=6, pady=(10, 3)
+            row=7, column=1, sticky="w", padx=6, pady=(10, 3)
         )
-        self._status = StatusLabel(self, row=7)
+        self._status = StatusLabel(self, row=8)
 
     def reload(self) -> None:
         try:
@@ -146,6 +171,20 @@ class RiskTab(ttk.Frame):
         self._bank_starting_balance.insert(
             0, decimal_to_entry_text(bank_settings.starting_balance_usd)
         )
+
+        try:
+            importlib.reload(telegram_config_module)
+            telegram_settings = telegram_config_module.DEFAULT_TELEGRAM_SETTINGS
+        except Exception as exc:
+            self._status.show_error(
+                t("Could not load configs/telegram_config.py: {exc}", exc=exc)
+            )
+            return
+
+        self._telegram_enabled_var.set(telegram_settings.enabled)
+        self._current_telegram_bot_token = telegram_settings.bot_token
+        self._current_telegram_chat_id = telegram_settings.chat_id
+
         self._status.clear()
 
     def _on_save(self) -> None:
@@ -177,6 +216,11 @@ class RiskTab(ttk.Frame):
                     self._bank_starting_balance.get(), t("Starting balance (USD)")
                 ),
             )
+            telegram_settings = TelegramSettings(
+                enabled=self._telegram_enabled_var.get(),
+                bot_token=self._current_telegram_bot_token,
+                chat_id=self._current_telegram_chat_id,
+            )
         except (InvalidOperation, ValueError, TypeError) as exc:
             self._status.show_error(str(exc))
             return
@@ -187,6 +231,7 @@ class RiskTab(ttk.Frame):
             write_config_file(
                 PORTFOLIO_BANK_CONFIG_PATH, render_portfolio_bank_config(bank_settings)
             )
+            write_config_file(TELEGRAM_CONFIG_PATH, render_telegram_config(telegram_settings))
         except OSError as exc:
             self._status.show_error(t("Could not write file: {exc}", exc=exc))
             return

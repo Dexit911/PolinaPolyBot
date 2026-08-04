@@ -1,8 +1,8 @@
-"""Tests for ui/config_writer.py::render_instances_config and
-render_schedule_config.
+"""Tests for ui/config_writer.py::render_instances_config,
+render_schedule_config, and render_telegram_config.
 
-The other render_*_config functions have no existing test coverage and
-are out of scope for this change.
+The remaining render_*_config functions have no existing test coverage
+and are out of scope for this change.
 """
 
 from __future__ import annotations
@@ -12,9 +12,14 @@ from datetime import time as dt_time
 
 from configs.candle_streak_config import DEFAULT_CANDLE_STREAK_SETTINGS
 from configs.schedule_config import DEFAULT_SCHEDULE_CONFIG
+from notifications.config import TelegramSettings
 from trading.instances import BotInstance, default_instance_from_legacy_configs
 from trading.schedule import ScheduleConfig, ScheduleMode, TimeWindow
-from ui.config_writer import render_instances_config, render_schedule_config
+from ui.config_writer import (
+    render_instances_config,
+    render_schedule_config,
+    render_telegram_config,
+)
 
 
 def test_render_instances_config_produces_valid_python():
@@ -95,3 +100,14 @@ def test_render_schedule_config_whitelist_mode_round_trips():
     namespace: dict[str, object] = {}
     exec(content, namespace)
     assert namespace["DEFAULT_SCHEDULE_CONFIG"] == config
+
+
+def test_render_telegram_config_round_trips():
+    settings = TelegramSettings(enabled=False, bot_token="123:abc", chat_id="-5434621699")
+
+    content = render_telegram_config(settings)
+    ast.parse(content)
+
+    namespace: dict[str, object] = {}
+    exec(content, namespace)
+    assert namespace["DEFAULT_TELEGRAM_SETTINGS"] == settings

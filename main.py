@@ -13,9 +13,10 @@ from bot.supervisor import run_all_bots
 from configs.market_config import MARKET_CONFIGS
 from configs.portfolio_bank_config import DEFAULT_PORTFOLIO_BANK_SETTINGS
 from configs.risk_config import DEFAULT_RISK_SETTINGS
+from configs.telegram_config import DEFAULT_TELEGRAM_SETTINGS
 from configs.trading_config import DEFAULT_TRADING_SETTINGS
 from market.listeners import ListenerConfig
-from notifications.config import load_telegram_settings
+from notifications.config import resolve_telegram_settings
 from notifications.handler import TelegramLogHandler
 from notifications.ledger_watcher import watch_trade_history
 from notifications.telegram_notifier import TelegramNotifier
@@ -96,14 +97,15 @@ def build_executor(*, live: bool) -> TradeExecutor:
 
 def setup_telegram_notifications() -> TelegramNotifier | None:
     """Start the Telegram notifier and attach it to the trade log, if
-    TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID are set in .env. None (feature off,
-    not an error) otherwise -- see notifications/config.py.
+    configs/telegram_config.py::DEFAULT_TELEGRAM_SETTINGS.enabled and its
+    bot_token/chat_id are set. None (feature off, not an error) otherwise
+    -- see notifications/config.py.
 
     Attaching a logging.Handler to TRADE_LOGGER_NAME is the exact extension
     point bot/logging_setup.py's own docstring describes for a future
     subscriber; nothing else about how bots run changes because of this.
     """
-    telegram_settings = load_telegram_settings()
+    telegram_settings = resolve_telegram_settings(DEFAULT_TELEGRAM_SETTINGS)
     if telegram_settings is None:
         return None
 
