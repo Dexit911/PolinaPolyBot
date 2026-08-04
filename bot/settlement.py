@@ -33,7 +33,6 @@ async def settle_session(
     strategy_key: str | None,
     market_key: str,
     live_loss_guard: LiveLossGuard | None = None,
-    is_live: bool = False,
 ) -> None:
     """Resolve the session that just ended and fan the result out to this
     bot's risk state, the shared bank, the persisted ledger, and the
@@ -43,11 +42,6 @@ async def settle_session(
     live_state through too -- run_market_session() already builds
     session_state from live_state.market_slug, so they're always the same
     value.
-
-    is_live is only used to tag the trade_resolved log event below (see
-    notifications/handler.py, which picks the Telegram message's real-money
-    vs paper mode marker from it) -- it never changes anything about how
-    this session is resolved or recorded.
     """
     resolved_outcome = await resolve_session_outcome(
         market_slug=session_state.market_slug,
@@ -63,29 +57,14 @@ async def settle_session(
     if profit_usd is not None:
         bank.record_realized_pnl(profit_usd)
 
-    if won is not None:
-        entry = session_state.entry
-        # "trade_resolved", not "session_resolved" -- update_risk_state_
-        # after_session() above already logs a "session_resolved" event of
-        # its own (trading/risk_rules.py), for the per-bot consecutive-loss
-        # streak, with a different field set. This one exists for
-        # notifications/handler.py's Telegram bridge to pick up win/loss.
-        log_trade_event(
-            f"Trade resolved: {'WON' if won else 'LOST'} {session_state.market_slug}",
-            event="trade_resolved",
-            is_live=is_live,
-            won=won,
-            market_slug=session_state.market_slug,
-            outcome_held=entry.outcome.value if entry is not None else None,
-            resolved_outcome=resolved_outcome.value if resolved_outcome is not None else None,
-            profit_usd=str(profit_usd) if profit_usd is not None else None,
-        )
-
     # Process-wide, not this bot's own risk_state -- see trading/funds::
     # LiveLossGuard. A no-op when the setting is off or the process isn't
-    # running live to begin with.
+    # running live to begin with. market_slug is this guard's session_id
+    # -- see its own docstring for why (unique per window per bot, and
+    # what keeps this Gamma-confirmed call from double-counting a loss
+    # bot/runner.py's RTDS-derived record_fast_loss() already claimed).
     if live_loss_guard is not None:
-        live_loss_guard.record_session(won)
+        live_loss_guard.record_session(session_state.market_slug, won=won)
 
     _record_session_history(
         trade_history=trade_history,

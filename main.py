@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import contextlib
 import logging
 
 from auth.clob_client import build_client
@@ -16,6 +17,7 @@ from configs.trading_config import DEFAULT_TRADING_SETTINGS
 from market.listeners import ListenerConfig
 from notifications.config import load_telegram_settings
 from notifications.handler import TelegramLogHandler
+from notifications.ledger_watcher import watch_trade_history
 from notifications.telegram_notifier import TelegramNotifier
 from strategies.registry import STRATEGY_FACTORIES
 from trading.execution import LiveExecutor, PaperExecutor, SwitchableExecutor, TradeExecutor
@@ -153,6 +155,7 @@ async def main() -> None:
         log_trade_event(str(exc), event="startup_blocked", level=logging.ERROR)
         raise SystemExit(1) from exc
 
+    ledger_watcher_task: asyncio.Task[None] | None = None
     try:
         instances = resolve_instances(args)
         listener_config = ListenerConfig(
@@ -167,6 +170,17 @@ async def main() -> None:
         # loop, never a second process).
         trade_history = load_trade_history()
 
+        # Watches the same ledger file for newly-resolved trades and
+        # notifies Telegram -- a separate reader, same pattern the Tk UI
+        # already uses for its own process (see notifications/ledger_
+        # watcher.py's own docstring). No-op background task if Telegram
+        # isn't configured.
+        if telegram_notifier is not None:
+            ledger_watcher_task = asyncio.create_task(
+                watch_trade_history(telegram_notifier, executor),
+                name="telegram-ledger-watcher",
+            )
+
         await run_all_bots(
             instances,
             executor=executor,
@@ -178,6 +192,10 @@ async def main() -> None:
             retry_seconds=args.retry_seconds,
         )
     finally:
+        if ledger_watcher_task is not None:
+            ledger_watcher_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await ledger_watcher_task
         if telegram_notifier is not None:
             telegram_notifier.stop()
         lock.release()

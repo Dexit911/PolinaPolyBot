@@ -54,19 +54,6 @@ GUI readiness:
                                  pending_resolution.py)
         strategy_state       -- reason (a strategy's own on_session_resolved()
                                  note about its cross-session state, if any)
-        trade_resolved        -- is_live, won, market_slug, outcome_held,
-                                 resolved_outcome, profit_usd -- a traded
-                                 session's win/loss became known, either
-                                 immediately (bot/settlement.py) or later via
-                                 a Gamma retry (trading/pending_resolution.py).
-                                 Distinct from trading/risk_rules.py's own
-                                 "session_resolved" (a different event, for
-                                 the per-bot consecutive-loss streak).
-                                 notifications/handler.py is this event's
-                                 only current subscriber -- fires for both
-                                 live and paper trades, is_live only picks
-                                 which mode tag the Telegram message gets
-                                 (see that module's own docstring).
         slot_claimed          -- (see trading/funds::TradingSlotArbiter) --
                                  this bot just won the shared trading slot;
                                  only logged for a genuinely new grant, not a

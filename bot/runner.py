@@ -21,6 +21,7 @@ from market.live_feeds import LiveFeed
 from market.price_service import PriceService
 from market.state import LiveMarketState
 from strategies.base import BaseStrategy
+from strategies.types import Outcome
 from trading.execution import TradeExecutor
 from trading.funds import BalanceService, LiveLossGuard, PortfolioBank, TradingSlotArbiter
 from trading.outcome_catalog import (
@@ -42,16 +43,31 @@ from trading.trade_history import TradeHistory
 logger = logging.getLogger(__name__)
 
 
-def _is_live(executor: TradeExecutor) -> bool:
-    """Whether `executor` is currently placing real orders.
+def _fast_loss_detected(
+    *,
+    outcome_catalog: OutcomeCatalog,
+    just_ended_start_ts: int,
+    entry_outcome: Outcome,
+) -> bool:
+    """Whether trading/outcome_catalog/'s RTDS-derived resolution for the
+    window that just ended already shows a loss for entry_outcome (what
+    this session actually bet) -- see trading/funds::LiveLossGuard.
+    record_fast_loss()'s own docstring for why this is safe to act on
+    immediately instead of waiting for Gamma.
 
-    Duck-typed (not an isinstance check against trading.execution) so this
-    stays correct if a future executor variant adds is_live too. Checked
-    fresh at each call site rather than cached, since a SwitchableExecutor
-    can flip live->paper mid-run (trading/funds::LiveLossGuard) and this
-    must reflect that flip immediately, not the state at loop start.
+    outcome_catalog.recent()'s own staleness check (only returns anything
+    if just_ended_start_ts really is the most recently RTDS-resolved
+    window) means this naturally returns False -- not a wrong answer --
+    whenever the catalog hasn't caught up yet (e.g. a missed anchor
+    capture, or this strategy never requested LiveFeed.MARKET_HISTORY at
+    all, so the catalog was never fed to begin with): the normal Gamma
+    path is always the fallback, this is purely an early add-on.
     """
-    return getattr(executor, "is_live", False)
+    fast_outcomes = outcome_catalog.recent(1, most_recent_start_ts=just_ended_start_ts)
+    if not fast_outcomes:
+        return False
+    fast_outcome = fast_outcomes[0]
+    return fast_outcome != Outcome.NONE and fast_outcome != entry_outcome
 
 
 async def run_bot_loop(
@@ -237,7 +253,6 @@ async def run_bot_loop(
             market_key=market_key,
             bank=bank,
             live_loss_guard=live_loss_guard,
-            is_live=_is_live(executor),
         )
 
         # Patches any catalog entry a missed RTDS anchor capture left as
@@ -284,6 +299,13 @@ async def run_bot_loop(
                     name=f"{market_key} next-window prep",
                 )
 
+            # Captured before live_state is reassigned below (to the next
+            # window's state) -- this is the just-started session's own
+            # window start_ts, needed after next_state_task is awaited to
+            # check whether the catalog resolved *this* window's outcome
+            # via RTDS in the meantime (see _fast_loss_detected() above).
+            just_ended_start_ts = live_state.market_window_start
+
             session_state = await run_market_session(
                 market_key=market_key,
                 strategy=strategy,
@@ -311,7 +333,6 @@ async def run_bot_loop(
                 strategy_key=strategy_key,
                 market_key=market_key,
                 live_loss_guard=live_loss_guard,
-                is_live=_is_live(executor),
             )
 
             # Give up the shared trading slot once this bot's own cycle is
@@ -325,6 +346,26 @@ async def run_bot_loop(
                 log_trade_event("Trading slot released", event="slot_released")
 
             live_state = await next_state_task if next_state_task is not None else None
+
+            # Best-effort early loss signal via RTDS -- only meaningful
+            # once next_state_task (if any) has actually run, since that's
+            # what captures the next window's anchor price and lets the
+            # catalog resolve *this* window's outcome (see trading/
+            # outcome_catalog/catalog.py::record_anchor_price). A no-op
+            # whenever there's nothing to check: no trade this session, no
+            # guard configured, or the catalog hasn't resolved it (yet, or
+            # ever, e.g. this strategy never requested history at all).
+            if (
+                next_state_task is not None
+                and live_loss_guard is not None
+                and session_state.entry is not None
+                and _fast_loss_detected(
+                    outcome_catalog=outcome_catalog,
+                    just_ended_start_ts=just_ended_start_ts,
+                    entry_outcome=session_state.entry.outcome,
+                )
+            ):
+                live_loss_guard.record_fast_loss(session_state.market_slug)
 
         except asyncio.CancelledError:
             await _discard(next_state_task)
