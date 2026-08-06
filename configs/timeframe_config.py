@@ -13,7 +13,7 @@ TIMEFRAME_CONFIGS: dict[str, TimeframeConfig] = {
         prepare_seconds_before_start=10,
         allow_join_active_session=True,
         active_windows=(
-            ActiveWindow("14:30", "15:00"),
+            ActiveWindow("14:00", "15:00"),
         ),
     ),
     "5m": TimeframeConfig(
@@ -22,7 +22,7 @@ TIMEFRAME_CONFIGS: dict[str, TimeframeConfig] = {
         prepare_seconds_before_start=10,
         allow_join_active_session=False,
         active_windows=(
-            ActiveWindow("04:30", "05:00"),
+            ActiveWindow("00:00", "05:00"),
         ),
     ),
 }

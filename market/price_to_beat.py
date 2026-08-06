@@ -37,37 +37,57 @@ async def get_price_to_beat(
     session: aiohttp.ClientSession,
     market_start_ts: int,
     config: MarketConfig,
+    *,
+    retry_attempts: int = 5,
+    retry_seconds: float = 1.0,
 ) -> dict[str, Any]:
-    """Fetch the fixed anchor price for one market window."""
+    """Fetch the fixed anchor price for one market window.
+
+    Right at a window's own boundary this endpoint can briefly answer for
+    the new candle before it's actually computed one --
+    `{"openPrice": None, "completed": False, "incomplete": True, ...}` --
+    which self-resolves within a second or two. Retried in place a few
+    times for that specific shape so a lost race here doesn't have to
+    fall all the way back to bot/runner.py's much coarser whole-session
+    retry (which also re-does market lookup from scratch). A response
+    that's missing openPrice for any other reason still raises immediately
+    on the first attempt.
+    """
     start_iso = api_iso_from_seconds(market_start_ts)
     end_iso = api_iso_from_seconds(market_start_ts + config.window_seconds)
 
-    data = await request_json(
-        session,
-        "GET",
-        CRYPTO_PRICE_API,
-        params={
-            "symbol": config.symbol,
-            "eventStartTime": start_iso,
-            "variant": config.price_variant,
-            "endDate": end_iso,
-        },
-        headers={
-            "Accept": "application/json",
-            "Referer": "https://polymarket.com/",
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 Chrome/142 Safari/537.36",
-        },
-    )
+    data: dict[str, Any] = {}
+    for attempt in range(retry_attempts):
+        data = await request_json(
+            session,
+            "GET",
+            CRYPTO_PRICE_API,
+            params={
+                "symbol": config.symbol,
+                "eventStartTime": start_iso,
+                "variant": config.price_variant,
+                "endDate": end_iso,
+            },
+            headers={
+                "Accept": "application/json",
+                "Referer": "https://polymarket.com/",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 Chrome/142 Safari/537.36",
+            },
+        )
 
-    if not isinstance(data, dict):
-        raise RuntimeError(f"Unexpected price-to-beat response: {data!r}")
+        if not isinstance(data, dict):
+            raise RuntimeError(f"Unexpected price-to-beat response: {data!r}")
 
-    open_price = data.get("openPrice")
-    if open_price is None:
-        raise RuntimeError(f"Price-to-beat response has no openPrice: {data!r}")
+        open_price = data.get("openPrice")
+        if open_price is not None:
+            return {"price_to_beat": float(open_price), "raw": data}
 
-    return {"price_to_beat": float(open_price), "raw": data}
+        if not data.get("incomplete") or attempt == retry_attempts - 1:
+            break
+        await asyncio.sleep(retry_seconds)
+
+    raise RuntimeError(f"Price-to-beat response has no openPrice: {data!r}")
 
 
 class _ClosestPriceTracker:
