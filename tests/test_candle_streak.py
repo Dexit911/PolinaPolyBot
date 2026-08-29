@@ -181,17 +181,16 @@ def test_down_streak_triggers_an_up_bet(tmp_path):
     assert result.order.token_id == "UP_TOKEN"
 
 
-def test_deciding_to_bet_immediately_opens_the_trade_cycle(tmp_path):
-    """has_open_trade_cycle (and so the shared trading slot, see
-    trading/funds::TradingSlotArbiter) must go True the instant a bet
-    is decided, not once it's confirmed -- otherwise a retry could lose
-    the slot to another bot and never get through at all."""
+def test_deciding_to_bet_immediately_commits_the_pending_direction(tmp_path):
+    """_pending_direction must be set the instant a bet is decided, not
+    once it's confirmed -- see _place_bet's own docstring for why a
+    retry must reuse the same committed decision."""
     strategy = make_strategy(tmp_path)
-    assert not strategy.has_open_trade_cycle
+    assert strategy._pending_direction is None
 
     strategy.evaluate(snapshot("s1", (Outcome.UP, Outcome.UP, Outcome.UP)))
 
-    assert strategy.has_open_trade_cycle
+    assert strategy._pending_direction is not None
 
 
 def test_same_session_reevaluation_does_not_place_a_second_bet(tmp_path):
@@ -235,31 +234,6 @@ def test_unconfirmed_bet_keeps_retrying_into_a_new_session(tmp_path):
     assert retry.order is not None
     assert retry.order.outcome == Outcome.DOWN
     assert retry.order.amount_usd == Decimal("5.00")  # not doubled -- still the same decision
-
-
-def test_slot_denial_abandons_the_decision_instead_of_retrying(tmp_path):
-    """A bet denied the shared trading slot (lost priority arbitration to
-    another bot) never held it in the first place -- unlike a genuine
-    order-submission failure, this must not be retried into a future
-    session against a streak that's no longer there. See bot/session/
-    execute_signal.py's slot_denied=True call and CandleStreakStrategy.
-    on_order_result's docstring."""
-    strategy = make_strategy(tmp_path)
-    history = (Outcome.UP, Outcome.UP, Outcome.UP)
-
-    first = strategy.evaluate(snapshot("s1", history))
-    assert first.order is not None
-    assert strategy.has_open_trade_cycle
-
-    strategy.on_order_result(submitted=False, slot_denied=True)
-
-    assert strategy._pending_direction is None
-    assert not strategy.has_open_trade_cycle
-
-    # No streak in s2 -- must not replay the abandoned UP decision.
-    result = strategy.evaluate(snapshot("s2", (Outcome.UP, Outcome.DOWN, Outcome.UP)))
-    assert result.order is None
-    assert result.reason == "No streak detected"
 
 
 def test_confirmation_anchors_result_check_to_the_session_it_actually_landed_in(tmp_path):
@@ -426,7 +400,7 @@ def test_stale_history_while_pending_does_not_advance_or_lose_state(tmp_path):
 
 def test_no_liquidity_commits_and_retries_until_liquidity_returns(tmp_path):
     """Ask unavailable at decision time no longer forgets the decision --
-    it commits (holding the shared trading slot) and keeps retrying every
+    it commits (_pending_direction is set) and keeps retrying every
     heartbeat, same as any other failed submission, until liquidity is
     back."""
     strategy = make_strategy(tmp_path)
@@ -434,7 +408,7 @@ def test_no_liquidity_commits_and_retries_until_liquidity_returns(tmp_path):
 
     result = strategy.evaluate(snapshot("s1", history, down_ask=None))
     assert result.order is None
-    assert strategy.has_open_trade_cycle
+    assert strategy._pending_direction is not None
 
     retry = strategy.evaluate(snapshot("s1", history, down_ask=DEFAULT_ASK))
     assert retry.order is not None
@@ -552,13 +526,12 @@ def test_unconfirmed_retry_keeps_retrying_at_the_giveup_threshold(tmp_path):
 
     assert retry.order is not None
     assert retry.order.outcome == Outcome.DOWN
-    assert strategy.has_open_trade_cycle
+    assert strategy._pending_direction is not None
 
 
 def test_unconfirmed_retry_gives_up_past_the_giveup_threshold(tmp_path):
     """Past the cap, an unconfirmed bet is evidently never going to
-    confirm -- give up outright and release the shared trading slot,
-    rather than retrying forever and starving every other bot."""
+    confirm -- give up outright rather than retrying forever."""
     strategy = make_strategy(tmp_path)
     history = (Outcome.UP, Outcome.UP, Outcome.UP)
 
@@ -568,7 +541,6 @@ def test_unconfirmed_retry_gives_up_past_the_giveup_threshold(tmp_path):
     assert result.order is None
     assert "giving up" in result.reason.lower()
     assert strategy._pending_direction is None
-    assert not strategy.has_open_trade_cycle
 
 
 def test_giveup_on_unconfirmed_retry_does_not_count_as_a_doubling(tmp_path):

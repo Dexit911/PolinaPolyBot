@@ -42,6 +42,18 @@ class MarketSnapshot:
     # this field. Empty if there's no history yet.
     market_history: tuple[Outcome, ...] = ()
 
+    # The *next* window's own token IDs and best-bid prices, polled by
+    # market/listeners.py::run_next_market_book_listener while this
+    # session is still running -- see LiveFeed.NEXT_MARKET_BOOK. None
+    # until that listener resolves the next window's tokens via Gamma;
+    # only present for strategies that declare that feed (e.g.
+    # strategies/nastradamus.py).
+    next_market_slug: Optional[str] = None
+    next_up_token_id: Optional[str] = None
+    next_down_token_id: Optional[str] = None
+    next_up_best_bid: Optional[Decimal] = None
+    next_down_best_bid: Optional[Decimal] = None
+
     @property
     def has_price_difference(self) -> bool:
         """Whether price_difference below is safe to read.
@@ -87,6 +99,15 @@ class LiveMarketState:
     # listener.
     market_history: tuple[Outcome, ...] = field(default_factory=tuple)
 
+    # See MarketSnapshot's own next_market_* fields above -- updated by
+    # market/listeners.py::run_next_market_book_listener.
+    next_market_slug: Optional[str] = None
+    next_up_token_id: Optional[str] = None
+    next_down_token_id: Optional[str] = None
+    next_up_best_bid: Optional[Decimal] = None
+    next_down_best_bid: Optional[Decimal] = None
+    next_book_timestamp_ms: Optional[int] = None
+
     def __str__(self) -> str:
         return (
             "LiveMarketState(\n"
@@ -122,6 +143,26 @@ class LiveMarketState:
     def update_market_history(self, history: tuple[Outcome, ...]) -> None:
         self.market_history = history
 
+    def update_next_market(self, slug: str, up_token_id: str, down_token_id: str) -> None:
+        """Called once, as soon as market/listeners.py::run_next_market_
+        book_listener resolves the next window's tokens via Gamma -- the
+        book prices themselves arrive separately via update_next_market_
+        book() on the listener's own poll cadence.
+        """
+        self.next_market_slug = slug
+        self.next_up_token_id = up_token_id
+        self.next_down_token_id = down_token_id
+
+    def update_next_market_book(
+        self,
+        up_best_bid: Optional[Decimal],
+        down_best_bid: Optional[Decimal],
+        timestamp_ms: int,
+    ) -> None:
+        self.next_up_best_bid = up_best_bid
+        self.next_down_best_bid = down_best_bid
+        self.next_book_timestamp_ms = timestamp_ms
+
     def missing_live_feeds(self, required_feeds: Iterable[LiveFeed] = DEFAULT_LIVE_FEEDS) -> list[LiveFeed]:
         """Return feeds that have never been reported by a listener yet.
 
@@ -144,6 +185,12 @@ class LiveMarketState:
 
         if LiveFeed.DOWN_BEST_ASK in required and self.down_price_timestamp_ms is None:
             missing.append(LiveFeed.DOWN_BEST_ASK)
+
+        # Waiting on either the token-id resolution or the first book poll
+        # both look the same here -- next_book_timestamp_ms is None until
+        # the listener has done both (see update_next_market_book()).
+        if LiveFeed.NEXT_MARKET_BOOK in required and self.next_book_timestamp_ms is None:
+            missing.append(LiveFeed.NEXT_MARKET_BOOK)
 
         return missing
 
@@ -176,6 +223,11 @@ class LiveMarketState:
             down_price_timestamp_ms=self.down_price_timestamp_ms,
             captured_at_ms=time.time_ns() // 1_000_000,
             market_history=self.market_history,
+            next_market_slug=self.next_market_slug,
+            next_up_token_id=self.next_up_token_id,
+            next_down_token_id=self.next_down_token_id,
+            next_up_best_bid=self.next_up_best_bid,
+            next_down_best_bid=self.next_down_best_bid,
         )
 
     def is_finished(self, current_unix: int) -> bool:

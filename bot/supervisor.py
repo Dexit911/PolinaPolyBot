@@ -1,22 +1,26 @@
 """Runs N bot instances (see trading/instances.py) concurrently in one
-process, on one event loop, sharing one wallet.
+process, on one event loop, fanning every bot's trades out across N
+wallets (see trading/profiles.py).
 
 Easy idea:
     bot/runner.py::run_bot_loop already takes everything it needs as
-    parameters (market, strategy, executor, shared services) -- this
-    file's only job is to build one set of those parameters per enabled
-    BotInstance and run them all as sibling asyncio tasks, plus own the
-    things that must be shared across all of them: trading/funds's
-    BalanceService (one wallet balance), TradingSlotArbiter (one
-    trading slot, priority-ordered by manifest position), and
-    LiveLossGuard (one real-money losing-streak breaker, shared since
-    every bot trades through the same executor), and market/
-    rtds_hub.py's RTDSHub (one RTDS connection per symbol, deduplicated
-    across every bot -- see market/price_service.py::PriceService, the
-    adapter actually passed down to bot/runner.py). _prewarm_all_markets()
-    opens every configured market's connection up front (see configs/
-    market_config.py::MARKET_CONFIGS), not just the ones `instances`
-    happens to trade right now.
+    parameters (market, strategy, per-wallet runtimes) -- this file's
+    only job is to build one ProfileRuntime bundle per enabled wallet
+    (trading/funds's BalanceService/PortfolioBank/LiveLossGuard, keyed by
+    that wallet's own TradeExecutor) plus one set of run_bot_loop
+    parameters per enabled BotInstance, and run them all as sibling
+    asyncio tasks -- along with market/rtds_hub.py's RTDSHub (one RTDS
+    connection per symbol, deduplicated across every bot -- see market/
+    price_service.py::PriceService, the adapter actually passed down to
+    bot/runner.py). _prewarm_all_markets() opens every configured
+    market's connection up front (see configs/market_config.py::
+    MARKET_CONFIGS), not just the ones `instances` happens to trade right
+    now.
+
+    Every enabled wallet's ProfileRuntime is handed to every bot task --
+    a wallet is never tied to one bot (see trading/profiles.py). There is
+    no shared trading-slot arbiter: each wallet independently decides,
+    per trade, whether it can take it (see bot/session/execute_signal.py).
 
     main.py is the only caller -- both its "real manifest" and "CLI
     override / no manifest yet" paths end up here (see trading/
@@ -28,18 +32,15 @@ Failure isolation:
     (network hiccups, a slow Gamma settlement, etc) -- anything that
     still escapes it is a programming error, not something to retry
     automatically (a crash loop would just hammer the exchange's APIs).
-    That bot's task ends, logged loudly, and stays stopped; every other
-    bot's task keeps running. If the crashed bot held the shared trading
-    slot, it's released here so the roster doesn't deadlock waiting for
-    a bot that will never call bot/runner.py's own release again.
+    That bot's task ends, logged loudly; every other bot's task keeps
+    running.
 """
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from bot.logging_setup import CURRENT_BOT_ID, log_trade_event
 from bot.runner import run_bot_loop
@@ -50,63 +51,72 @@ from market.rtds_hub import RTDSHub
 from strategies.candle_streak_state import state_path_for_bot
 from strategies.registry import build_strategy
 from trading.execution import SwitchableExecutor, TradeExecutor
-from trading.funds import (
-    BalanceService,
-    LiveLossGuard,
-    PortfolioBank,
-    PortfolioBankSettings,
-    TradingSlotArbiter,
-)
+from trading.funds import BalanceService, LiveLossGuard, PortfolioBank
 from trading.instances import BotInstance
 from trading.outcome_catalog import OutcomeCatalog
 from trading.outcome_catalog.ui_snapshot import snapshot_path_for_bot
-from trading.risk_rules import RiskSettings
+from trading.profiles import Profile, ProfileRuntime
 from trading.trade_history import TradeHistory
 
 logger = logging.getLogger(__name__)
 
 # Spreads out each bot's startup work (most notably the one-time Gamma
-# backfill in trading/outcome_catalog/backfill.py, which is itself a
+# backfill in trading/outcome_backfill.py, which is itself a
 # retry-forever burst of requests) instead of every bot hitting Gamma in
 # the same instant.
 _STARTUP_STAGGER_SECONDS = 0.5
 
 
+def _build_profile_runtimes(
+    profiles: Sequence[Profile], executors: Mapping[str, TradeExecutor]
+) -> dict[str, ProfileRuntime]:
+    runtimes: dict[str, ProfileRuntime] = {}
+    for profile in profiles:
+        executor = executors[profile.profile_id]
+        balance_service = BalanceService(executor, profile.risk_settings)
+        bank = PortfolioBank(profile.portfolio_bank_settings.starting_balance_usd)
+        # Only meaningful when running live through a SwitchableExecutor
+        # (see main.py::build_executor) -- constructed with executor=None
+        # otherwise, which makes every record_session() call downstream a
+        # no-op.
+        live_loss_guard = LiveLossGuard(
+            executor=executor if isinstance(executor, SwitchableExecutor) else None,
+            limit=profile.risk_settings.switch_to_paper_after_losses,
+        )
+        runtimes[profile.profile_id] = ProfileRuntime(
+            profile=profile,
+            executor=executor,
+            balance_service=balance_service,
+            bank=bank,
+            live_loss_guard=live_loss_guard,
+        )
+    return runtimes
+
+
 async def run_all_bots(
     instances: Sequence[BotInstance],
     *,
-    executor: TradeExecutor,
+    profiles: Sequence[Profile],
+    executors: Mapping[str, TradeExecutor],
     trade_history: TradeHistory,
-    risk_settings: RiskSettings,
-    portfolio_bank_settings: PortfolioBankSettings,
     listener_config: ListenerConfig,
     evaluate_every_seconds: float,
     retry_seconds: float = 5.0,
-    arbitration_seconds: float = 1.0,
 ) -> None:
     """Run every instance in `instances` (already filtered to enabled
     ones by the caller -- see trading/instances.py::enabled_instances)
-    until cancelled.
-
-    arbitration_seconds is passed straight through to TradingSlotArbiter
-    -- overridable so tests don't have to wait out the real default.
+    until cancelled, fanning each one's trades out across every entry in
+    `profiles` (already filtered to enabled wallets with a usable
+    executor -- see main.py::build_executors).
     """
     if not instances:
         logger.warning("No enabled bot instances configured -- nothing to run.")
         return
+    if not profiles:
+        logger.warning("No enabled wallet has a usable executor -- nothing to run.")
+        return
 
-    balance_service = BalanceService(executor, risk_settings)
-    arbiter = TradingSlotArbiter(
-        [instance.bot_id for instance in instances], arbitration_seconds=arbitration_seconds
-    )
-    bank = PortfolioBank(portfolio_bank_settings.starting_balance_usd)
-    # Only meaningful when running live through a SwitchableExecutor (see
-    # main.py::build_executor) -- constructed with executor=None otherwise,
-    # which makes every record_session() call downstream a no-op.
-    live_loss_guard = LiveLossGuard(
-        executor=executor if isinstance(executor, SwitchableExecutor) else None,
-        limit=risk_settings.switch_to_paper_after_losses,
-    )
+    profile_runtimes = _build_profile_runtimes(profiles, executors)
     hub = RTDSHub(listener_config=listener_config)
     price_service = PriceService(hub, listener_config=listener_config)
     await _prewarm_all_markets(hub)
@@ -116,16 +126,12 @@ async def run_all_bots(
             _run_one_bot(
                 instance,
                 index=index,
-                executor=executor,
                 trade_history=trade_history,
-                arbiter=arbiter,
-                balance_service=balance_service,
-                bank=bank,
+                profile_runtimes=profile_runtimes,
                 listener_config=listener_config,
                 price_service=price_service,
                 evaluate_every_seconds=evaluate_every_seconds,
                 retry_seconds=retry_seconds,
-                live_loss_guard=live_loss_guard,
             ),
             name=instance.bot_id,
         )
@@ -169,16 +175,12 @@ async def _run_one_bot(
     instance: BotInstance,
     *,
     index: int,
-    executor: TradeExecutor,
     trade_history: TradeHistory,
-    arbiter: TradingSlotArbiter,
-    balance_service: BalanceService,
-    bank: PortfolioBank,
+    profile_runtimes: dict[str, ProfileRuntime],
     listener_config: ListenerConfig,
     price_service: PriceService,
     evaluate_every_seconds: float,
     retry_seconds: float,
-    live_loss_guard: LiveLossGuard,
 ) -> None:
     # Set once, at the very start of this bot's own task -- every log
     # line this bot's run_bot_loop() (and anything it awaits: its own
@@ -193,11 +195,24 @@ async def _run_one_bot(
     state_path = (
         state_path_for_bot(instance.bot_id) if instance.strategy_key == "candle_streak" else None
     )
+    # A strategy decides ONE amount_usd per signal (its own
+    # trade_amount_usd, or -- for CandleStreak's PERCENT_OF_BANK mode --
+    # settings.bet_percent * this bank's current_balance(), see strategies/
+    # candle_streak.py::_bet_amount). That single amount then fans out
+    # unchanged to every wallet, each independently capping/gating it by
+    # its own max_trade_usd/balance rules at execution time (see bot/
+    # session/execute_signal.py) -- the strategy layer itself stays
+    # wallet-agnostic, per the design in CLAUDE.md's "Multi-wallet"
+    # section. The first enabled wallet's PortfolioBank is used as this
+    # bot's own reference for that percent-of-bank math; which wallet is
+    # arbitrary but stable for the life of the process (profile order
+    # never changes mid-run).
+    representative_bank = next(iter(profile_runtimes.values())).bank
     strategy = build_strategy(
         instance.strategy_key,
         settings=instance.strategy_settings,
         state_path=state_path,
-        bank=bank,
+        bank=representative_bank,
     )
     config = get_market_config(instance.market_key)
     outcome_catalog = OutcomeCatalog(market_key=config.key, window_seconds=config.window_seconds)
@@ -209,18 +224,14 @@ async def _run_one_bot(
             evaluate_every_seconds=evaluate_every_seconds,
             listener_config=listener_config,
             price_service=price_service,
-            executor=executor,
             trade_history=trade_history,
             outcome_catalog=outcome_catalog,
-            arbiter=arbiter,
-            balance_service=balance_service,
-            bank=bank,
+            profile_runtimes=profile_runtimes,
             bot_id=instance.bot_id,
             retry_seconds=retry_seconds,
             strategy_key=instance.strategy_key,
             max_consecutive_losses=instance.max_consecutive_losses,
             snapshot_path=snapshot_path_for_bot(instance.bot_id),
-            live_loss_guard=live_loss_guard,
         )
     except asyncio.CancelledError:
         raise
@@ -232,7 +243,3 @@ async def _run_one_bot(
             event="bot_fatal",
             level=logging.ERROR,
         )
-        if arbiter.holder_id() == instance.bot_id:
-            with contextlib.suppress(Exception):
-                await arbiter.release(instance.bot_id)
-                log_trade_event("Trading slot released", event="slot_released", reason="bot_fatal")

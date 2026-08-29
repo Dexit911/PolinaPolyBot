@@ -11,6 +11,7 @@ import ast
 from datetime import time as dt_time
 
 from configs.candle_streak_config import DEFAULT_CANDLE_STREAK_SETTINGS
+from configs.nastradamus_config import DEFAULT_NASTRADAMUS_SETTINGS
 from configs.schedule_config import DEFAULT_SCHEDULE_CONFIG
 from notifications.config import TelegramSettings
 from trading.instances import BotInstance, default_instance_from_legacy_configs
@@ -48,6 +49,25 @@ def test_render_instances_config_round_trips_polina_and_candle_streak():
     exec(content, namespace)
 
     assert namespace["BOT_INSTANCES"] == (polina_instance, candle_streak_instance)
+
+
+def test_render_instances_config_round_trips_nastradamus():
+    nastradamus_instance = BotInstance(
+        bot_id="btc-5m-nastradamus",
+        enabled=True,
+        market_key="btc-5m",
+        strategy_key="nastradamus",
+        max_consecutive_losses=None,
+        strategy_settings=DEFAULT_NASTRADAMUS_SETTINGS,
+    )
+
+    content = render_instances_config([nastradamus_instance])
+    ast.parse(content)
+
+    namespace: dict[str, object] = {}
+    exec(content, namespace)
+
+    assert namespace["BOT_INSTANCES"] == (nastradamus_instance,)
 
 
 def test_render_instances_config_preserves_priority_order():

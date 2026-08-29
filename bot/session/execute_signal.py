@@ -1,17 +1,18 @@
-"""Slippage checks, shared-slot arbitration, and handing an order to the
-executor -- the last step before a strategy's trade signal either becomes
-a real order or gets skipped for this window.
+"""Slippage checks and the per-wallet fan-out -- the last step before a
+strategy's trade signal either becomes one or more real orders (one per
+enabled wallet that can afford it) or gets skipped for this window.
 """
 
+from collections.abc import Mapping
 from decimal import Decimal
 
 from bot.heartbeat import HeartbeatResult
 from bot.logging_setup import log_trade_event
 from market.state import LiveMarketState, MarketSnapshot
 from strategies.base import BaseStrategy
-from strategies.types import Outcome
-from trading.execution import TradeExecutor
-from trading.funds import BalanceService, TradingSlotArbiter
+from strategies.types import Outcome, TimeInForce
+from trading.orders.types import OrderPurpose
+from trading.profiles import ProfileRuntime
 from trading.session_state import SessionState
 
 
@@ -22,11 +23,9 @@ def _ask_price_for_outcome(snapshot: MarketSnapshot, outcome: Outcome) -> Decima
 async def execute_trade_signal(
     *,
     result: HeartbeatResult,
-    executor: TradeExecutor,
     session_state: SessionState,
     live_state: LiveMarketState,
-    arbiter: TradingSlotArbiter,
-    balance_service: BalanceService,
+    profile_runtimes: Mapping[str, ProfileRuntime],
     bot_id: str,
     strategy: BaseStrategy,
 ) -> None:
@@ -49,6 +48,8 @@ async def execute_trade_signal(
     # (that can only ever be a ceiling, never a floor -- see
     # strategies/polina.py::PolinaSettings.buy_slippage), so it's checked
     # here, right before submission, against a freshly read current ask.
+    # Checked once, before any wallet-specific logic below -- market
+    # conditions, not a per-wallet concern.
     if order.buy_slippage is not None:
         current_ask = (
             live_state.up_best_ask if order.outcome == Outcome.UP else live_state.down_best_ask
@@ -114,39 +115,75 @@ async def execute_trade_signal(
             strategy.on_order_result(submitted=False)
             return
 
-    # Shared-wallet gate: only the bot holding the trading slot may place
-    # an order (see trading/funds::TradingSlotArbiter). Denied claims
-    # skip this window's trade entirely -- never queued -- so a lower-
-    # priority bot's history/catalog still keeps updating normally while
-    # blocked.
-    claim = await arbiter.try_claim(bot_id)
-    if not claim.granted:
-        log_trade_event(
-            f"Skipping trade: trading slot unavailable ({claim.reason})",
-            event="slot_blocked",
-            reason=claim.reason,
-        )
-        strategy.on_order_result(submitted=False, slot_denied=True)
-        return
+    session_state.record_signal_attempt()
 
-    if claim.reason == "granted":
-        # Only a genuinely new grant, not "already holding" (a mid-cycle
-        # strategy re-claiming across sessions) -- see trading/funds::
-        # TradingSlotArbiter.try_claim(). Lets a UI (ui/log_hub.py) derive
-        # "who holds the slot right now" from the log stream alone, since
-        # the arbiter itself is in-process and never crosses the bot
-        # subprocess boundary (see ui/bot_process.py).
-        log_trade_event("Trading slot claimed", event="slot_claimed")
+    # Per-wallet fan-out: no shared exclusivity between wallets or bots
+    # (see CLAUDE.md's "Multi-wallet" section for why that's safe) --
+    # every enabled wallet independently checks its own floor/ceiling
+    # against its own cached balance and, if allowed, executes through
+    # its own executor (which enforces that wallet's own max_trade_usd
+    # ceiling internally). A wallet that's blocked or rejected just sits
+    # this trade out; every other wallet still gets its own attempt.
+    is_resting = order.time_in_force == TimeInForce.GTC
+    any_filled = False
+    any_placed = False
+    for profile_id, runtime in profile_runtimes.items():
+        if not runtime.profile.enabled:
+            continue
 
-    execution_result = await executor.execute(order)
-    strategy.on_order_result(submitted=execution_result.success)
+        risk_result = await runtime.balance_service.check_global_risk()
+        if not risk_result.allowed:
+            log_trade_event(
+                f"Skipping trade on wallet {profile_id}: {risk_result.reason}",
+                event="wallet_blocked",
+                profile_id=profile_id,
+                reason=risk_result.reason,
+            )
+            continue
 
-    if execution_result.success:
+        if is_resting:
+            # GTC entry: posts to the book and waits, rather than filling
+            # (or failing) immediately -- bot/session/run.py's resting-
+            # order tracker discovers the eventual fill/no-fill later, so
+            # there's nothing to record_entry() yet.
+            resting_result = await runtime.executor.place_resting_order(
+                order, purpose=OrderPurpose.ENTRY, profile_id=profile_id
+            )
+            if not resting_result.success:
+                log_trade_event(
+                    f"Resting order rejected on wallet {profile_id}: {resting_result.reason}",
+                    event="wallet_order_rejected",
+                    profile_id=profile_id,
+                    reason=resting_result.reason,
+                )
+                continue
+
+            any_placed = True
+            assert resting_result.handle is not None
+            await runtime.balance_service.force_refresh()
+            session_state.record_pending_order(
+                profile_id, resting_result.handle, bracket=order.bracket
+            )
+            continue
+
+        execution_result = await runtime.executor.execute(order)
+        if not execution_result.success:
+            log_trade_event(
+                f"Order rejected on wallet {profile_id}: {execution_result.reason}",
+                event="wallet_order_rejected",
+                profile_id=profile_id,
+                reason=execution_result.reason,
+            )
+            continue
+
+        any_filled = True
         # The cache must reflect spent funds immediately, not wait out the
-        # rest of BalanceService's TTL window -- the next risk check (this
-        # bot's or another's) could otherwise see a stale, too-high balance.
-        await balance_service.force_refresh()
-        session_state.record_trade(
+        # rest of BalanceService's TTL window -- the next risk check for
+        # this same wallet (this bot's or a different bot's) could
+        # otherwise see a stale, too-high balance.
+        await runtime.balance_service.force_refresh()
+        session_state.record_entry(
+            profile_id,
             outcome=order.outcome,
             # None for strategies that never requested LiveFeed.CURRENT_
             # PRICE -- see MarketSnapshot.has_price_difference and
@@ -168,19 +205,17 @@ async def execute_trade_signal(
             amount_usd=order.amount_usd,
         )
 
-    # Release right away once this decision is fully resolved (filled or
-    # not) if the strategy has no reason to keep exclusive access -- e.g.
-    # Polina places at most one trade per session and never enters a
-    # cross-session recovery, so once that trade is placed there is
-    # nothing left for it to do with the slot; holding it until this
-    # session's window ends would starve a different-timeframe bot for no
-    # reason (this is what used to make two Polina bots on different
-    # timeframes look like they were "waiting on" each other). Skipped
-    # when the strategy already considers itself mid-cycle (e.g.
-    # CandleStreak sets its pending state as part of deciding to bet,
-    # before execution is attempted, and has_open_trade_cycle stays True
-    # until the cycle resolves) -- that case releases the normal way, via
-    # bot/runner.py's post-resolution check.
-    if not strategy.has_open_trade_cycle:
-        await arbiter.release(bot_id)
-        log_trade_event("Trading slot released", event="slot_released")
+    if is_resting:
+        # A resting entry's fate isn't known yet -- only fire the result
+        # now if nothing ever got as far as resting (every wallet
+        # declined/was rejected), since then there's nothing left to
+        # discover later. Otherwise defer: bot/session/run.py's tracker
+        # loop makes this same call once the entry actually fills, or
+        # once the window ends without it filling.
+        if any_placed:
+            session_state.awaiting_entry_result = True
+        else:
+            strategy.on_order_result(submitted=False)
+        return
+
+    strategy.on_order_result(submitted=any_filled)

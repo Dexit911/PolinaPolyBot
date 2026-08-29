@@ -11,11 +11,14 @@ CLAUDE.md's "GUI never touches bot internals"). Reusing that same
 established boundary here means notifications/ never has to hook into, or
 even import, bot/settlement.py or trading/pending_resolution.py at all.
 
-Live vs paper is inferred from the shared executor's own is_live state
-(duck-typed, e.g. trading.execution.SwitchableExecutor) at the moment a
-resolved trade is noticed, rather than a field on the ledger record --
-SessionRecord doesn't carry one, and adding it would mean touching bot/
-settlement.py, exactly what this module exists to avoid.
+Live vs paper is inferred from that record's own wallet's executor is_live
+state (duck-typed, e.g. trading.execution.SwitchableExecutor, looked up by
+SessionRecord.profile_id) at the moment a resolved trade is noticed,
+rather than a field on the ledger record -- SessionRecord doesn't carry
+one, and adding it would mean touching bot/settlement.py, exactly what
+this module exists to avoid. A record with no profile_id (a legacy row
+from before per-wallet execution existed) is reported as paper -- there's
+no wallet left to ask.
 
 The traded window's start/end time (e.g. "17:00-17:05") is derived from
 configs/market_config.py::MarketConfig.start_ts_for_slug() -- reversing
@@ -31,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Mapping
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
@@ -106,7 +110,7 @@ def _format_resolved_trade(record: SessionRecord, *, is_live: bool) -> str:
 
 async def watch_trade_history(
     notifier: TelegramNotifier,
-    executor: object,
+    executors: Mapping[str, object],
     *,
     path: Path = DEFAULT_TRADE_HISTORY_PATH,
     poll_seconds: float = _DEFAULT_POLL_SECONDS,
@@ -118,8 +122,8 @@ async def watch_trade_history(
     The ledger already on disk when this starts seeds `seen` without
     notifying -- only sessions that resolve *after* this starts should
     produce a message, not the bot's entire history on every process
-    restart. executor is duck-typed (see module docstring) so this never
-    needs to import a concrete executor type.
+    restart. executors (profile_id -> executor) are duck-typed (see module
+    docstring) so this never needs to import a concrete executor type.
     """
     seen = {_record_key(r) for r in _resolved_trades(load_trade_history(path).records)}
 
@@ -144,6 +148,7 @@ async def watch_trade_history(
                 continue
             seen.add(key)
             try:
+                executor = executors.get(record.profile_id) if record.profile_id else None
                 is_live = bool(getattr(executor, "is_live", False))
                 notifier.notify(_format_resolved_trade(record, is_live=is_live))
             except Exception:

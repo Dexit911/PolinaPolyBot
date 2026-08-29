@@ -67,6 +67,13 @@ class SessionRecord:
     strategy_key: str | None = None
     market_key: str | None = None
     record_id: str | None = None
+    # Which wallet this record's fill belongs to (see trading/profiles.py)
+    # -- None for a traded=False row (nobody filled) and for any record
+    # written before per-wallet execution existed, same optional/backward-
+    # compatible pattern as bot_id. A signal that fills on N wallets
+    # produces N records sharing the same market_slug/resolved_outcome but
+    # each with its own profile_id/entry_price/amount_usd/pnl_usd.
+    profile_id: str | None = None
     # When the trade actually fired (EntryContext.entered_at_ms), as opposed
     # to resolved_at_ms above (when this session's outcome was settled --
     # up to a full window later). None for traded=False rows and any record
@@ -75,6 +82,21 @@ class SessionRecord:
     # resolved_at_ms is systematically late for that by however long the
     # session window ran after entry.
     entered_at_ms: int | None = None
+    # The price a resting sell (take-profit/stop-loss, see trading/orders/
+    # bracket.py) actually closed this position at -- None for every
+    # record that closes the ordinary way, by market resolution. Set
+    # together with close_reason by bot/settlement.py::settle_bracket_fill;
+    # both stay None for every record written before this existed.
+    exit_price: Decimal | None = None
+    # "take_profit" / "stop_loss" for a record closed by
+    # settle_bracket_fill(); None for a record closed by market
+    # resolution (the ordinary path, bot/settlement.py::settle_session) or
+    # a traded=False row. This is what pending_records() below checks
+    # instead of resolved_outcome -- a bracket-closed record's
+    # resolved_outcome stays None forever (it never needs Gamma), so
+    # without this it would look pending forever to trading/pending_
+    # resolution.py.
+    close_reason: str | None = None
 
     def to_json_dict(self) -> dict[str, object]:
         return {
@@ -93,7 +115,10 @@ class SessionRecord:
             "strategy_key": self.strategy_key,
             "market_key": self.market_key,
             "record_id": self.record_id,
+            "profile_id": self.profile_id,
             "entered_at_ms": self.entered_at_ms,
+            "exit_price": str(self.exit_price) if self.exit_price is not None else None,
+            "close_reason": self.close_reason,
         }
 
     @staticmethod
@@ -123,7 +148,10 @@ class SessionRecord:
             strategy_key=_optional_str("strategy_key"),
             market_key=_optional_str("market_key"),
             record_id=_optional_str("record_id"),
+            profile_id=_optional_str("profile_id"),
             entered_at_ms=None if entered_at_ms is None else int(entered_at_ms),
+            exit_price=_decimal("exit_price"),
+            close_reason=_optional_str("close_reason"),
         )
 
 
@@ -143,6 +171,22 @@ def compute_pnl_usd(*, entry_price: Decimal, amount_usd: Decimal, won: bool) -> 
     if entry_price <= 0:
         return -amount_usd
     return amount_usd * (Decimal(1) / entry_price - Decimal(1))
+
+
+def compute_pnl_usd_from_exit(
+    *, entry_price: Decimal, exit_price: Decimal, amount_usd: Decimal
+) -> Decimal:
+    """P&L for a position closed by selling back on the open market
+    (trading/orders/bracket.py's take-profit/stop-loss legs) instead of
+    holding to resolution -- unlike compute_pnl_usd's binary $1/$0
+    redemption, the payoff here is just the raw price move: amount_usd
+    worth of shares bought at entry_price is amount_usd/entry_price
+    shares, sold at exit_price for amount_usd/entry_price * exit_price,
+    net amount_usd * (exit_price/entry_price - 1).
+    """
+    if entry_price <= 0:
+        return -amount_usd
+    return amount_usd * (exit_price / entry_price - Decimal(1))
 
 
 @dataclass(slots=True)
@@ -288,8 +332,13 @@ def pending_records(history: TradeHistory) -> list[SessionRecord]:
     full record (not just the slug) since a multi-bot process needs
     record.bot_id to decide which bot should retry it, and update_
     resolved_outcome() below needs the whole record to match on.
+
+    Excludes a record with close_reason set -- that's a position closed by
+    our own resting sell (bot/settlement.py::settle_bracket_fill), which
+    resolved_outcome stays None for forever since it never needs Gamma;
+    without this check it would look pending here forever too.
     """
-    return [r for r in history.records if r.resolved_outcome is None]
+    return [r for r in history.records if r.resolved_outcome is None and r.close_reason is None]
 
 
 def update_resolved_outcome(

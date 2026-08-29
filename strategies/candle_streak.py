@@ -67,9 +67,8 @@ _PENDING_WARNING_WINDOW_MULTIPLIER = 4
 # giving up outright -- unlike the warning above, this does change the
 # decision: past this point, on_order_result(submitted=True) is evidently
 # never coming (e.g. the exchange rejecting every FOK attempt), and
-# retrying forever would hold the shared trading slot (see
-# has_open_trade_cycle below) and starve every other bot indefinitely.
-# See _unconfirmed_giveup() below.
+# retrying forever would leave this bot stuck resubmitting a decision
+# that will never confirm. See _unconfirmed_giveup() below.
 _PENDING_GIVEUP_WINDOW_MULTIPLIER = 8
 
 @dataclass(frozen=True, slots=True)
@@ -208,20 +207,6 @@ class CandleStreakStrategy(BaseStrategy):
         self._last_attempt_window_start: int | None = None
 
     @property
-    def has_open_trade_cycle(self) -> bool:
-        """True from the moment a bet is decided (_place_bet) until it's
-        banked as a win or the recovery cap is hit (_reset_to_idle, called
-        by both _bank_win and _give_up) -- exactly the window bot/runner.py
-        must keep this bot holding the shared trading slot for, since
-        interrupting a martingale mid-recovery would lock in its losses
-        (see trading/funds::TradingSlotArbiter's no-preemption rule).
-        True even before confirmation/while retrying an unconfirmed
-        submission -- releasing early would let another bot take the slot
-        and block the retry from ever going through.
-        """
-        return self._pending_direction is not None
-
-    @property
     def required_history_depth(self) -> int:
         return self.settings.streak_length
 
@@ -293,10 +278,8 @@ class CandleStreakStrategy(BaseStrategy):
         _PENDING_GIVEUP_WINDOW_MULTIPLIER window-lengths since the first
         attempt, though, on_order_result(submitted=True) is evidently
         never coming (e.g. the exchange rejecting every FOK attempt), and
-        this bet gives up outright -- the same has_open_trade_cycle ->
-        False transition a resolved loss past max_doublings triggers,
-        which lets bot/runner.py release the shared trading slot right
-        away instead of starving every other bot indefinitely.
+        this bet gives up outright -- the same _reset_to_idle() transition
+        a resolved loss past max_doublings triggers.
 
         Not a martingale loss: an order that never confirmed never became
         a real position, so this must not increment _doublings_so_far
@@ -313,7 +296,7 @@ class CandleStreakStrategy(BaseStrategy):
 
         return self._give_up(
             f"Unconfirmed bet still not submitted after {elapsed}s "
-            f"(normally ~{window_seconds}s) -- giving up and releasing the trading slot"
+            f"(normally ~{window_seconds}s) -- giving up"
         )
 
     def _handle_pending_result_inner(self, market: MarketSnapshot) -> StrategyResult:
@@ -433,14 +416,12 @@ class CandleStreakStrategy(BaseStrategy):
         """Commit to a fresh decision (new streak entry, or a doubled
         recovery bet) and build its first order attempt.
 
-        Commits pending_direction/pending_bet_amount right away --
-        has_open_trade_cycle must go True from this instant, not once the
-        order is actually confirmed, so the shared trading slot (see
-        trading/funds::TradingSlotArbiter) is held through every retry
-        this decision takes rather than being lost to another bot
-        mid-retry. pending_confirmed starts False and only flips True in
-        on_order_result() below, once execute_signal.py reports the order
-        actually went through.
+        Commits pending_direction/pending_bet_amount right away, from
+        this instant, not once the order is actually confirmed, so a
+        retry reuses the same committed decision instead of re-deriving
+        it (see _retry_pending_bet). pending_confirmed starts False and
+        only flips True in on_order_result() below, once execute_signal.py
+        reports the order actually went through on at least one wallet.
 
         pending_first_attempted_at_start is set here, unconditionally --
         _place_bet is only ever called to start a brand-new order attempt
@@ -516,37 +497,20 @@ class CandleStreakStrategy(BaseStrategy):
             ),
         )
 
-    def on_order_result(self, *, submitted: bool, slot_denied: bool = False) -> None:
+    def on_order_result(self, *, submitted: bool) -> None:
         """Confirms (or leaves unconfirmed) the bet _place_bet/
         _retry_pending_bet just proposed -- see evaluate()'s docstring
         comment for why an unconfirmed bet must never be read as a real
         result.
 
-        slot_denied=True (implies submitted=False) abandons the decision
-        outright instead of retrying it: this bet lost the priority
-        arbitration and never actually held the shared trading slot (see
-        BaseStrategy.on_order_result's docstring -- once granted, the
-        arbiter treats every later claim from the same bot_id as "already
-        holding," never denied, so this can never cut short a real
-        martingale recovery mid-cycle). Denied because it wasn't this
-        bot's turn is not the same thing as a real order attempt failing
-        -- there's no in-flight submission to protect by retrying, only a
-        streak-detection snapshot that's about to go stale. Resetting to
-        idle here means the next heartbeat's evaluate() re-checks the
-        streak fresh via _check_for_streak() instead of replaying this
-        decision against whatever session happens to be active whenever
-        the slot eventually frees up -- a bet only ever goes out because
-        the strategy evaluated a real streak, never merely because it
-        finally became this bot's turn.
-
-        Plain submitted=False (slot_denied=False) intentionally changes
-        nothing: pending_direction/pending_bet_amount/doublings_so_far
-        all stay exactly as already decided, so the very next heartbeat's
+        submitted=False intentionally changes nothing:
+        pending_direction/pending_bet_amount/doublings_so_far all stay
+        exactly as already decided, so the very next heartbeat's
         evaluate() calls _retry_pending_bet() again with the same
         decision -- no state to roll back, because nothing was committed
-        as *confirmed* yet. This covers the other submitted=False cause:
-        a genuine attempt that reached the executor/slippage guard and
-        failed, worth retrying within the same live cycle.
+        as *confirmed* yet. This covers every wallet declining or
+        rejecting the order (see bot/session/execute_signal.py's
+        fan-out), worth retrying within the same live cycle.
 
         submitted=True marks _last_attempt_market_slug (set by
         _build_order, right before this call) as "acted on," and starts
@@ -555,10 +519,6 @@ class CandleStreakStrategy(BaseStrategy):
         the session that first decided to bet, since a retry can span
         several sessions before finally going through.
         """
-        if slot_denied:
-            self._reset_to_idle()
-            self._persist()
-            return
         if not submitted:
             return
         self._pending_confirmed = True

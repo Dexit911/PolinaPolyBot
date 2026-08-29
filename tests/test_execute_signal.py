@@ -1,7 +1,6 @@
-"""Tests for bot/session/execute_signal.py: shared-slot release timing.
+"""Tests for bot/session/execute_signal.py: the per-wallet fan-out.
 
-No network, no real waiting -- PaperExecutor always fills instantly and
-TradingSlotArbiter's arbitration_seconds is set tiny.
+No network, no real waiting -- PaperExecutor always fills instantly.
 """
 
 from __future__ import annotations
@@ -13,10 +12,12 @@ from decimal import Decimal
 from bot.heartbeat import HeartbeatResult, HeartbeatStatus
 from bot.session.execute_signal import execute_trade_signal
 from market.state import LiveMarketState, MarketSnapshot
-from strategies.result import OrderIntent, StrategyResult
+from strategies.result import BracketSpec, OrderIntent, StrategyResult
 from strategies.types import Outcome, OrderSide, TimeInForce
 from trading.execution import ExecutionResult, PaperExecutor
-from trading.funds import BalanceService, TradingSlotArbiter
+from trading.funds import BalanceService, LiveLossGuard, PortfolioBank
+from trading.orders.types import OrderPurpose, RestingOrderHandle, RestingOrderResult
+from trading.profiles import Profile, ProfileRuntime
 from trading.risk_rules import RiskSettings
 from trading.session_state import SessionState
 
@@ -29,28 +30,37 @@ def async_test(fn):
     return wrapper
 
 
-class _NoCycleStrategy:
-    """Stand-in for a strategy like PolinaStrategy: at most one trade per
-    session, no cross-session recovery -- has_open_trade_cycle is always
-    False.
-    """
+class _RecordingStrategy:
+    def __init__(self) -> None:
+        self.submitted_calls: list[bool] = []
 
-    has_open_trade_cycle = False
-
-    def on_order_result(self, *, submitted: bool, slot_denied: bool = False) -> None:
-        pass
+    def on_order_result(self, *, submitted: bool) -> None:
+        self.submitted_calls.append(submitted)
 
 
-class _OpenCycleStrategy:
-    """Stand-in for a strategy like CandleStreak mid-recovery --
-    has_open_trade_cycle stays True across a filled order until its own
-    cycle resolves later.
-    """
+def _profile(profile_id: str, *, enabled: bool = True) -> Profile:
+    from trading.funds import PortfolioBankSettings
 
-    has_open_trade_cycle = True
+    return Profile(
+        profile_id=profile_id,
+        display_name=profile_id,
+        enabled=enabled,
+        signature_type=3,
+        max_trade_usd=Decimal("100"),
+        risk_settings=RiskSettings(enabled=False),
+        portfolio_bank_settings=PortfolioBankSettings(starting_balance_usd=Decimal("50")),
+    )
 
-    def on_order_result(self, *, submitted: bool, slot_denied: bool = False) -> None:
-        pass
+
+def _runtime(profile_id: str, executor, *, enabled: bool = True) -> ProfileRuntime:
+    profile = _profile(profile_id, enabled=enabled)
+    return ProfileRuntime(
+        profile=profile,
+        executor=executor,
+        balance_service=BalanceService(executor, profile.risk_settings),
+        bank=PortfolioBank(profile.portfolio_bank_settings.starting_balance_usd),
+        live_loss_guard=LiveLossGuard(executor=None, limit=None),
+    )
 
 
 def _snapshot() -> MarketSnapshot:
@@ -106,52 +116,179 @@ def _trade_signal(snapshot: MarketSnapshot) -> HeartbeatResult:
     )
 
 
-async def _execute(strategy, *, bot_id: str, arbiter: TradingSlotArbiter) -> None:
-    snapshot = _snapshot()
-    balance_service = BalanceService(PaperExecutor(), RiskSettings(enabled=False))
-    await execute_trade_signal(
-        result=_trade_signal(snapshot),
-        executor=PaperExecutor(),
-        session_state=SessionState(market_slug=snapshot.market_slug),
-        live_state=_live_state(snapshot),
-        arbiter=arbiter,
-        balance_service=balance_service,
-        bot_id=bot_id,
-        strategy=strategy,
-    )
-
-
-@async_test
-async def test_no_cycle_strategy_releases_slot_immediately_after_a_fill():
-    """A strategy with has_open_trade_cycle=False (e.g. PolinaStrategy) must
-    give up the shared trading slot the instant its trade fills, not hold
-    it until bot/runner.py's post-session check -- otherwise a different-
-    timeframe bot sharing the wallet is denied for the rest of this
-    session's (possibly much longer) window for no reason. This is what
-    used to make two Polina bots on different timeframes look like they
-    were stuck waiting on each other.
-    """
-    arbiter = TradingSlotArbiter(["a", "b"], arbitration_seconds=0.01)
-
-    await _execute(_NoCycleStrategy(), bot_id="a", arbiter=arbiter)
-
-    assert arbiter.holder_id() is None
-
-
-class _FakeLiveExecutor:
-    """Stands in for LiveExecutor: reports a fixed actual_price, distinct
-    from the snapshot's up_best_ask (0.6), so a test can tell which one
-    session_state actually recorded.
+class _FakeExecutor:
+    """Reports a fixed actual_price/success, distinct from the snapshot's
+    up_best_ask (0.6), so a test can tell which one session_state actually
+    recorded.
     """
 
-    def __init__(self, actual_price: Decimal) -> None:
+    def __init__(self, *, success: bool = True, actual_price: Decimal | None = None) -> None:
+        self._success = success
         self._actual_price = actual_price
 
     async def execute(self, order: OrderIntent) -> ExecutionResult:
-        return ExecutionResult(success=True, reason="filled", actual_price=self._actual_price)
+        return ExecutionResult(
+            success=self._success,
+            reason="filled" if self._success else "rejected",
+            actual_price=self._actual_price,
+        )
 
     async def get_balance_usd(self) -> Decimal | None:
         return None
+
+
+@async_test
+async def test_fans_out_to_every_enabled_wallet():
+    """One signal fills on every enabled wallet independently -- each gets
+    its own entry recorded.
+    """
+    snapshot = _snapshot()
+    session_state = SessionState(market_slug=snapshot.market_slug)
+    strategy = _RecordingStrategy()
+    profile_runtimes = {
+        "alice": _runtime("alice", _FakeExecutor(actual_price=Decimal("0.61"))),
+        "bob": _runtime("bob", _FakeExecutor(actual_price=Decimal("0.62"))),
+    }
+
+    await execute_trade_signal(
+        result=_trade_signal(snapshot),
+        session_state=session_state,
+        live_state=_live_state(snapshot),
+        profile_runtimes=profile_runtimes,
+        bot_id="test-bot",
+        strategy=strategy,
+    )
+
+    assert set(session_state.entries) == {"alice", "bob"}
+    assert session_state.entries["alice"].entry_price == Decimal("0.61")
+    assert session_state.entries["bob"].entry_price == Decimal("0.62")
+    assert strategy.submitted_calls == [True]
+
+
+@async_test
+async def test_disabled_wallet_is_skipped():
+    snapshot = _snapshot()
+    session_state = SessionState(market_slug=snapshot.market_slug)
+    strategy = _RecordingStrategy()
+    profile_runtimes = {
+        "alice": _runtime("alice", _FakeExecutor(), enabled=False),
+        "bob": _runtime("bob", _FakeExecutor()),
+    }
+
+    await execute_trade_signal(
+        result=_trade_signal(snapshot),
+        session_state=session_state,
+        live_state=_live_state(snapshot),
+        profile_runtimes=profile_runtimes,
+        bot_id="test-bot",
+        strategy=strategy,
+    )
+
+    assert set(session_state.entries) == {"bob"}
+
+
+@async_test
+async def test_wallet_blocked_by_its_own_risk_rules_is_skipped_others_still_fill():
+    snapshot = _snapshot()
+    session_state = SessionState(market_slug=snapshot.market_slug)
+    strategy = _RecordingStrategy()
+
+    from trading.funds import PortfolioBankSettings
+
+    blocked_profile = Profile(
+        profile_id="blocked",
+        display_name="blocked",
+        enabled=True,
+        signature_type=3,
+        max_trade_usd=Decimal("100"),
+        risk_settings=RiskSettings(enabled=True, min_wallet_balance_usd=Decimal("1000")),
+        portfolio_bank_settings=PortfolioBankSettings(starting_balance_usd=Decimal("50")),
+    )
+    blocked_executor = PaperExecutor()
+    blocked_runtime = ProfileRuntime(
+        profile=blocked_profile,
+        executor=blocked_executor,
+        # PaperExecutor.get_balance_usd() always returns None, so a real
+        # floor/ceiling check would normally never trip -- force the block
+        # deterministically by making get_balance_usd() report $0 instead.
+        balance_service=BalanceService(
+            _FakeBalanceExecutor(Decimal("0")), blocked_profile.risk_settings
+        ),
+        bank=PortfolioBank(Decimal("50")),
+        live_loss_guard=LiveLossGuard(executor=None, limit=None),
+    )
+
+    profile_runtimes = {
+        "blocked": blocked_runtime,
+        "bob": _runtime("bob", _FakeExecutor()),
+    }
+
+    await execute_trade_signal(
+        result=_trade_signal(snapshot),
+        session_state=session_state,
+        live_state=_live_state(snapshot),
+        profile_runtimes=profile_runtimes,
+        bot_id="test-bot",
+        strategy=strategy,
+    )
+
+    assert set(session_state.entries) == {"bob"}
+
+
+class _FakeBalanceExecutor:
+    def __init__(self, balance: Decimal) -> None:
+        self._balance = balance
+
+    async def execute(self, order: OrderIntent) -> ExecutionResult:
+        raise AssertionError("should never be called on a wallet blocked by risk rules")
+
+    async def get_balance_usd(self) -> Decimal | None:
+        return self._balance
+
+
+@async_test
+async def test_rejected_order_on_one_wallet_does_not_block_others():
+    snapshot = _snapshot()
+    session_state = SessionState(market_slug=snapshot.market_slug)
+    strategy = _RecordingStrategy()
+    profile_runtimes = {
+        "rejects": _runtime("rejects", _FakeExecutor(success=False)),
+        "fills": _runtime("fills", _FakeExecutor(success=True, actual_price=Decimal("0.6"))),
+    }
+
+    await execute_trade_signal(
+        result=_trade_signal(snapshot),
+        session_state=session_state,
+        live_state=_live_state(snapshot),
+        profile_runtimes=profile_runtimes,
+        bot_id="test-bot",
+        strategy=strategy,
+    )
+
+    assert set(session_state.entries) == {"fills"}
+    assert strategy.submitted_calls == [True]
+
+
+@async_test
+async def test_no_wallet_filling_reports_submitted_false():
+    snapshot = _snapshot()
+    session_state = SessionState(market_slug=snapshot.market_slug)
+    strategy = _RecordingStrategy()
+    profile_runtimes = {
+        "rejects": _runtime("rejects", _FakeExecutor(success=False)),
+    }
+
+    await execute_trade_signal(
+        result=_trade_signal(snapshot),
+        session_state=session_state,
+        live_state=_live_state(snapshot),
+        profile_runtimes=profile_runtimes,
+        bot_id="test-bot",
+        strategy=strategy,
+    )
+
+    assert session_state.entries == {}
+    assert strategy.submitted_calls == [False]
 
 
 @async_test
@@ -162,34 +299,138 @@ async def test_records_actual_fill_price_over_the_snapshot_ask():
     """
     snapshot = _snapshot()
     actual_price = Decimal("0.65")
-    arbiter = TradingSlotArbiter(["a"], arbitration_seconds=0.01)
-    balance_service = BalanceService(PaperExecutor(), RiskSettings(enabled=False))
     session_state = SessionState(market_slug=snapshot.market_slug)
 
     await execute_trade_signal(
         result=_trade_signal(snapshot),
-        executor=_FakeLiveExecutor(actual_price),
         session_state=session_state,
         live_state=_live_state(snapshot),
-        arbiter=arbiter,
-        balance_service=balance_service,
-        bot_id="a",
-        strategy=_NoCycleStrategy(),
+        profile_runtimes={"a": _runtime("a", _FakeExecutor(actual_price=actual_price))},
+        bot_id="test-bot",
+        strategy=_RecordingStrategy(),
     )
 
-    assert session_state.entry is not None
-    assert session_state.entry.entry_price == actual_price
-    assert session_state.entry.entry_price != snapshot.up_best_ask
+    assert session_state.entries["a"].entry_price == actual_price
+    assert session_state.entries["a"].entry_price != snapshot.up_best_ask
+
+
+# ------------------------------------------------------------ GTC (resting) path
+
+
+def _resting_trade_signal(snapshot: MarketSnapshot, *, bracket: BracketSpec | None = None) -> HeartbeatResult:
+    order = OrderIntent(
+        outcome=Outcome.UP,
+        side=OrderSide.BUY,
+        token_id=snapshot.up_token_id,
+        amount_usd=Decimal("5"),
+        limit_price=Decimal("0.5"),
+        time_in_force=TimeInForce.GTC,
+        bracket=bracket,
+    )
+    return HeartbeatResult(
+        status=HeartbeatStatus.TRADE_SIGNAL,
+        reason="test resting signal",
+        snapshot=snapshot,
+        strategy_result=StrategyResult(reason="test resting signal", order=order),
+    )
+
+
+class _FakeRestingExecutor:
+    def __init__(self, *, success: bool = True) -> None:
+        self._success = success
+
+    async def execute(self, order: OrderIntent) -> ExecutionResult:
+        raise AssertionError("GTC orders must go through place_resting_order, not execute")
+
+    async def get_balance_usd(self) -> Decimal | None:
+        return None
+
+    async def place_resting_order(
+        self, order: OrderIntent, *, purpose: OrderPurpose, profile_id: str
+    ) -> RestingOrderResult:
+        if not self._success:
+            return RestingOrderResult(success=False, reason="rejected")
+        handle = RestingOrderHandle(
+            order_id=f"{profile_id}-order",
+            profile_id=profile_id,
+            token_id=order.token_id,
+            outcome=order.outcome,
+            side=order.side,
+            limit_price=order.limit_price,
+            amount_usd=order.amount_usd,
+            purpose=purpose,
+        )
+        return RestingOrderResult(success=True, reason="resting", handle=handle)
 
 
 @async_test
-async def test_open_cycle_strategy_keeps_holding_the_slot_after_a_fill():
-    """A strategy mid-cycle (has_open_trade_cycle=True, e.g. CandleStreak
-    mid-recovery) must keep the slot after a fill -- only bot/runner.py's
-    post-session check (once the cycle itself resolves) may release it.
+async def test_gtc_signal_places_resting_order_and_defers_result():
+    """A GTC entry mustn't record an entry or notify the strategy
+    immediately -- its fate is discovered later by bot/session/run.py's
+    tracker loop, see SessionState.awaiting_entry_result.
     """
-    arbiter = TradingSlotArbiter(["a", "b"], arbitration_seconds=0.01)
+    snapshot = _snapshot()
+    session_state = SessionState(market_slug=snapshot.market_slug)
+    strategy = _RecordingStrategy()
 
-    await _execute(_OpenCycleStrategy(), bot_id="a", arbiter=arbiter)
+    await execute_trade_signal(
+        result=_resting_trade_signal(snapshot),
+        session_state=session_state,
+        live_state=_live_state(snapshot),
+        profile_runtimes={"a": _runtime("a", _FakeRestingExecutor())},
+        bot_id="test-bot",
+        strategy=strategy,
+    )
 
-    assert arbiter.holder_id() == "a"
+    assert session_state.entries == {}
+    assert set(session_state.pending_orders) == {"a"}
+    assert session_state.pending_orders["a"].purpose == OrderPurpose.ENTRY
+    assert session_state.awaiting_entry_result is True
+    assert strategy.submitted_calls == []
+
+
+@async_test
+async def test_gtc_signal_all_rejected_reports_submitted_false_immediately():
+    snapshot = _snapshot()
+    session_state = SessionState(market_slug=snapshot.market_slug)
+    strategy = _RecordingStrategy()
+
+    await execute_trade_signal(
+        result=_resting_trade_signal(snapshot),
+        session_state=session_state,
+        live_state=_live_state(snapshot),
+        profile_runtimes={"a": _runtime("a", _FakeRestingExecutor(success=False))},
+        bot_id="test-bot",
+        strategy=strategy,
+    )
+
+    assert session_state.pending_orders == {}
+    assert session_state.awaiting_entry_result is False
+    assert strategy.submitted_calls == [False]
+
+
+@async_test
+async def test_gtc_signal_attaches_bracket_to_pending_order():
+    snapshot = _snapshot()
+    session_state = SessionState(market_slug=snapshot.market_slug)
+    strategy = _RecordingStrategy()
+    exit_order = OrderIntent(
+        outcome=Outcome.UP,
+        side=OrderSide.SELL,
+        token_id=snapshot.up_token_id,
+        amount_usd=Decimal("5"),
+        limit_price=Decimal("0.6"),
+        time_in_force=TimeInForce.GTC,
+    )
+    bracket = BracketSpec(take_profit=exit_order, stop_loss=exit_order)
+
+    await execute_trade_signal(
+        result=_resting_trade_signal(snapshot, bracket=bracket),
+        session_state=session_state,
+        live_state=_live_state(snapshot),
+        profile_runtimes={"a": _runtime("a", _FakeRestingExecutor())},
+        bot_id="test-bot",
+        strategy=strategy,
+    )
+
+    assert session_state.pending_brackets["a"] is bracket

@@ -1,10 +1,13 @@
-"""The multi-bot manifest: which bot instances exist, in what priority order.
+"""The multi-bot manifest: which bot instances exist.
 
 Easy idea:
     One process now runs N bot instances (see bot/supervisor.py), each
-    trading its own market on its own strategy/settings, sharing one
-    wallet via trading/funds. This module defines the shape of one
-    entry (BotInstance) and the rules a manifest of them must satisfy.
+    trading its own market on its own strategy/settings, fanning its
+    trades out across every enabled wallet (see trading/profiles.py).
+    This module defines the shape of one entry (BotInstance) and the
+    rules a manifest of them must satisfy. A BotInstance never
+    references a wallet -- every enabled wallet independently applies to
+    every bot's trades (see bot/session/execute_signal.py's fan-out).
 
 Round-1 restriction, deliberately: validate_instances() rejects two bots
 on the same market_key. Two strategies sharing one market would need a
@@ -12,9 +15,9 @@ shared per-market OutcomeCatalog/boundary-prep registry that doesn't
 exist yet (see CLAUDE.md's LiveFeed section) -- lifting this is future
 work, not a limitation baked into BotInstance itself.
 
-Priority for trading/funds::TradingSlotArbiter is simply a bot's
-position in the manifest sequence (index 0 = highest) -- there is no
-separate priority field to keep in sync with list order.
+Manifest order is cosmetic only (it just staggers each bot's startup,
+see bot/supervisor.py::_STARTUP_STAGGER_SECONDS) -- there is no shared
+trading slot to prioritize for anymore.
 
 This module never imports configs/instances.py (the generated manifest
 file) -- that would invert the dependency direction every other configs/*
@@ -29,6 +32,7 @@ from dataclasses import dataclass
 
 from configs.market_config import MARKET_CONFIGS
 from strategies.candle_streak import CandleStreakSettings
+from strategies.nastradamus import NastradamusSettings
 from strategies.polina import PolinaSettings
 from strategies.registry import SETTINGS_TYPES, STRATEGY_FACTORIES
 
@@ -47,12 +51,12 @@ class BotInstance:
 
     max_consecutive_losses is this bot's own circuit breaker (trading/
     risk_rules.py::check_loss_limit) -- the wallet floor/ceiling that
-    used to sit alongside it is now global (see trading/funds::
-    BalanceService), shared by every bot in the manifest. The no-trade
-    schedule (trading/schedule.py::ScheduleConfig) is also global now
-    (configs/schedule_config.py, edited from the GLOBAL tab) rather than
-    a field here -- every bot in the manifest observes the same blackout
-    windows.
+    used to sit alongside it now belongs to each wallet instead (see
+    trading/profiles.py::Profile.risk_settings), checked independently
+    per wallet at trade time, not per bot. The no-trade schedule
+    (trading/schedule.py::ScheduleConfig) is global (configs/
+    schedule_config.py, edited from the GLOBAL tab) rather than a field
+    here -- every bot in the manifest observes the same blackout windows.
     """
 
     bot_id: str
@@ -60,7 +64,7 @@ class BotInstance:
     market_key: str
     strategy_key: str
     max_consecutive_losses: int | None
-    strategy_settings: PolinaSettings | CandleStreakSettings
+    strategy_settings: PolinaSettings | CandleStreakSettings | NastradamusSettings
 
 
 def validate_instances(instances: Sequence[BotInstance]) -> None:
@@ -164,6 +168,7 @@ def default_instance_from_legacy_configs(
     """
     from configs.candle_streak_config import DEFAULT_CANDLE_STREAK_SETTINGS
     from configs.market_config import DEFAULT_MARKET_KEY
+    from configs.nastradamus_config import DEFAULT_NASTRADAMUS_SETTINGS
     from configs.polina_config import DEFAULT_POLINA_SETTINGS
     from configs.risk_config import DEFAULT_RISK_SETTINGS
     from configs.strategy_config import DEFAULT_STRATEGY_KEY
@@ -171,6 +176,7 @@ def default_instance_from_legacy_configs(
     settings_by_strategy_key = {
         "polina": DEFAULT_POLINA_SETTINGS,
         "candle_streak": DEFAULT_CANDLE_STREAK_SETTINGS,
+        "nastradamus": DEFAULT_NASTRADAMUS_SETTINGS,
     }
     resolved_strategy_key = strategy_key or DEFAULT_STRATEGY_KEY
 

@@ -34,7 +34,7 @@ from trading.trade_history import (
 )
 from ui.i18n import t
 
-_COLUMNS = ("time", "market", "side", "entry_price", "amount", "result", "pnl")
+_COLUMNS = ("time", "market", "side", "entry_price", "amount", "result", "closed_via", "pnl")
 
 
 class StatsTab(ttk.Frame):
@@ -82,6 +82,7 @@ class StatsTab(ttk.Frame):
             "entry_price": t("Entry price"),
             "amount": t("Amount (USD)"),
             "result": t("Result"),
+            "closed_via": t("Closed via"),
             "pnl": t("P&L (USD)"),
         }
         widths = {
@@ -91,6 +92,7 @@ class StatsTab(ttk.Frame):
             "entry_price": 75,
             "amount": 85,
             "result": 70,
+            "closed_via": 95,
             "pnl": 75,
         }
         for column in _COLUMNS:
@@ -146,6 +148,15 @@ class StatsTab(ttk.Frame):
                 result_text = t("PENDING")
             else:
                 result_text = t("WIN") if record.won else t("LOSS")
+            # close_reason is only ever set for a position closed early by
+            # its own resting sell (bot/settlement.py::settle_bracket_fill)
+            # -- None means the ordinary path, held to market resolution
+            # (bot/settlement.py::settle_session), including a still-
+            # PENDING row that hasn't resolved yet.
+            closed_via_text = {
+                "take_profit": t("Take profit"),
+                "stop_loss": t("Stop loss"),
+            }.get(record.close_reason, t("Resolution"))
             self._tree.insert(
                 "",
                 "end",
@@ -156,6 +167,7 @@ class StatsTab(ttk.Frame):
                     _format_decimal(record.entry_price),
                     _format_decimal(record.amount_usd),
                     result_text,
+                    closed_via_text,
                     _format_decimal(record.pnl_usd, signed=True),
                 ),
             )

@@ -26,9 +26,11 @@ from zoneinfo import ZoneInfo
 from bot.heartbeat import strategy_requires_boundary_prep
 from configs.candle_streak_config import DEFAULT_CANDLE_STREAK_SETTINGS
 from configs.market_config import MARKET_CONFIGS, get_market_config
+from configs.nastradamus_config import DEFAULT_NASTRADAMUS_SETTINGS
 from configs.polina_config import DEFAULT_POLINA_SETTINGS
 from configs.timeframe_config import get_timeframe_config
 from strategies.candle_streak import CandleStreakSettings
+from strategies.nastradamus import NastradamusSettings
 from strategies.polina import PolinaSettings
 from strategies.registry import STRATEGY_CLASSES, STRATEGY_FACTORIES
 from strategies.types import BetSizingMode, Outcome
@@ -51,6 +53,7 @@ from ui.tabs._widgets import (
 _SETTINGS_BY_STRATEGY_KEY = {
     "polina": DEFAULT_POLINA_SETTINGS,
     "candle_streak": DEFAULT_CANDLE_STREAK_SETTINGS,
+    "nastradamus": DEFAULT_NASTRADAMUS_SETTINGS,
 }
 
 _POLINA_FIELDS = (
@@ -69,10 +72,24 @@ _CANDLE_STREAK_FIELDS = (
     ("buy_slippage", "Buy slippage", False),
     ("doubling_multiplier", "Doubling multiplier", False),
 )
+# window_start/window_end are plain MM:SS strings, not Decimal/int -- kept
+# out of this generic (name, label, is_int) shape and handled as their
+# own dedicated widgets, same special-casing bet_sizing_mode/
+# fixed_bet_amount already get below for candle_streak.
+_NASTRADAMUS_FIELDS = (
+    ("entry_threshold", "Entry threshold", False),
+    ("take_profit_offset", "Take profit offset", False),
+    ("stop_loss_offset", "Stop loss offset", False),
+    ("amount_usd", "Trade amount (USD)", False),
+)
 
 
 def _fields_for(strategy_key: str):
-    return _POLINA_FIELDS if strategy_key == "polina" else _CANDLE_STREAK_FIELDS
+    if strategy_key == "polina":
+        return _POLINA_FIELDS
+    if strategy_key == "nastradamus":
+        return _NASTRADAMUS_FIELDS
+    return _CANDLE_STREAK_FIELDS
 
 
 class BotSettingsTab(ttk.Frame):
@@ -90,6 +107,10 @@ class BotSettingsTab(ttk.Frame):
         # None whenever the selected strategy isn't candle_streak.
         self._bet_sizing_mode: ttk.Combobox | None = None
         self._fixed_bet_amount: ttk.Entry | None = None
+        # Nastradamus-only: its peek window is a pair of plain MM:SS
+        # strings, same reason as above -- kept out of _entries.
+        self._nastradamus_window_start: ttk.Entry | None = None
+        self._nastradamus_window_end: ttk.Entry | None = None
         self._build()
 
     def set_bot_id(self, bot_id: str) -> None:
@@ -149,6 +170,8 @@ class BotSettingsTab(ttk.Frame):
         self._entries.clear()
         self._bet_sizing_mode = None
         self._fixed_bet_amount = None
+        self._nastradamus_window_start = None
+        self._nastradamus_window_end = None
 
         strategy_key = self._strategy.get()
         fields = _fields_for(strategy_key)
@@ -173,6 +196,15 @@ class BotSettingsTab(ttk.Frame):
                 t("Fixed bet amount (USD, if mode=fixed)"),
             )
 
+        if strategy_key == "nastradamus":
+            next_row = len(fields)
+            self._nastradamus_window_start = labeled_entry(
+                self._fields_frame, next_row, t("Peek window start (MM:SS, elapsed)")
+            )
+            self._nastradamus_window_end = labeled_entry(
+                self._fields_frame, next_row + 1, t("Peek window end (MM:SS, elapsed)")
+            )
+
     def _on_strategy_changed(self) -> None:
         """Changing the picker (without Save) swaps the fields frame to
         that strategy's own defaults -- Save is what actually commits a
@@ -187,6 +219,8 @@ class BotSettingsTab(ttk.Frame):
             self._entries[name].insert(0, text)
         if isinstance(settings, CandleStreakSettings):
             self._set_candle_streak_sizing_widgets(settings)
+        if isinstance(settings, NastradamusSettings):
+            self._set_nastradamus_window_widgets(settings)
         self._refresh_timeframe_info()
 
     def _set_candle_streak_sizing_widgets(self, settings: CandleStreakSettings) -> None:
@@ -195,6 +229,14 @@ class BotSettingsTab(ttk.Frame):
         self._bet_sizing_mode.set(BET_SIZING_MODE_RU[settings.bet_sizing_mode.value])
         self._fixed_bet_amount.delete(0, "end")
         self._fixed_bet_amount.insert(0, decimal_to_entry_text(settings.fixed_bet_amount))
+
+    def _set_nastradamus_window_widgets(self, settings: NastradamusSettings) -> None:
+        assert self._nastradamus_window_start is not None
+        assert self._nastradamus_window_end is not None
+        self._nastradamus_window_start.delete(0, "end")
+        self._nastradamus_window_start.insert(0, settings.window_start)
+        self._nastradamus_window_end.delete(0, "end")
+        self._nastradamus_window_end.insert(0, settings.window_end)
 
     def _refresh_timeframe_info(self) -> None:
         """Read-only summary of what this bot's current Market/Strategy
@@ -258,6 +300,8 @@ class BotSettingsTab(ttk.Frame):
             self._entries[name].insert(0, text)
         if isinstance(instance.strategy_settings, CandleStreakSettings):
             self._set_candle_streak_sizing_widgets(instance.strategy_settings)
+        if isinstance(instance.strategy_settings, NastradamusSettings):
+            self._set_nastradamus_window_widgets(instance.strategy_settings)
         self._status.clear()
 
     def _on_save(self) -> None:
@@ -288,11 +332,17 @@ class BotSettingsTab(ttk.Frame):
                 kwargs["fixed_bet_amount"] = parse_optional_decimal(
                     self._fixed_bet_amount.get(), t("Fixed bet amount")
                 )
-            settings = (
-                PolinaSettings(**kwargs)
-                if strategy_key == "polina"
-                else CandleStreakSettings(**kwargs)
-            )
+            if strategy_key == "nastradamus":
+                assert self._nastradamus_window_start is not None
+                assert self._nastradamus_window_end is not None
+                kwargs["window_start"] = self._nastradamus_window_start.get().strip()
+                kwargs["window_end"] = self._nastradamus_window_end.get().strip()
+            if strategy_key == "polina":
+                settings = PolinaSettings(**kwargs)
+            elif strategy_key == "nastradamus":
+                settings = NastradamusSettings(**kwargs)
+            else:
+                settings = CandleStreakSettings(**kwargs)
             max_losses = parse_optional_int(self._max_losses.get(), t("Max consecutive losses"))
         except (InvalidOperation, ValueError, TypeError) as exc:
             self._status.show_error(str(exc))

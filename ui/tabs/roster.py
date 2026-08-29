@@ -8,11 +8,13 @@ Settings/Logs/Stats -- the "GLOBAL" row (always first,
 unselectable/unremovable) switches back to the shared settings (which
 now include the no-trade Schedule -- see ui/app.py).
 
-Priority for the trading slot (trading/funds::TradingSlotArbiter) is
-simply row order here -- top = highest. Add/Remove/Move edit configs/
-instances.py through ui/instances_store.py; nothing here touches the
-running bot process directly (see ui/bot_process.py for why the GUI
-never does that).
+Row order is cosmetic only (it just staggers each bot's startup, see
+bot/supervisor.py::_STARTUP_STAGGER_SECONDS) -- there is no shared
+trading slot to prioritize for; every enabled wallet (ui/tabs/
+wallets_tab.py) independently applies to every bot here. Add/Remove/Move
+edit configs/instances.py through ui/instances_store.py; nothing here
+touches the running bot process directly (see ui/bot_process.py for why
+the GUI never does that).
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ from tkinter import messagebox, ttk
 
 from configs.candle_streak_config import DEFAULT_CANDLE_STREAK_SETTINGS
 from configs.market_config import MARKET_CONFIGS
+from configs.nastradamus_config import DEFAULT_NASTRADAMUS_SETTINGS
 from configs.polina_config import DEFAULT_POLINA_SETTINGS
 from strategies.registry import STRATEGY_FACTORIES
 from trading.instances import BotInstance, validate_instances
@@ -35,6 +38,7 @@ GLOBAL_ROW_ID = "__global__"
 _SETTINGS_BY_STRATEGY_KEY = {
     "polina": DEFAULT_POLINA_SETTINGS,
     "candle_streak": DEFAULT_CANDLE_STREAK_SETTINGS,
+    "nastradamus": DEFAULT_NASTRADAMUS_SETTINGS,
 }
 
 

@@ -16,6 +16,17 @@ class LiveFeed(StrEnum):
     # OutcomeCatalog at all for the active strategy. PolinaStrategy
     # declares this today (see strategies/polina.py).
     MARKET_HISTORY = "market_history"
+    # Best bid on the *next* window's Up/Down order books, polled while
+    # the current window is still running -- what strategies/
+    # nastradamus.py watches (Polymarket opens next-window betting ahead
+    # of the boundary, so early bids there already lean toward a side).
+    # Unlike UP_BEST_ASK/DOWN_BEST_ASK, the tokens this polls aren't the
+    # current session's own up_token_id/down_token_id -- market/
+    # listeners.py::run_next_market_book_listener resolves the next
+    # window's own tokens itself (a separate Gamma lookup, independent of
+    # bot/runner.py's own next-window prep task, which exists for anchor-
+    # price boundary capture and isn't threaded into a running session).
+    NEXT_MARKET_BOOK = "next_market_book"
 
 
 DEFAULT_LIVE_FEEDS = frozenset(

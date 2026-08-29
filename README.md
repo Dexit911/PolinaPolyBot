@@ -7,11 +7,12 @@ Automated Up/Down trading bot for Polymarket crypto markets (BTC/ETH), running t
 ```powershell
 pip install -r requirements.txt
 
-# One-time: link your wallet and save API creds to .env
-python -m auth.setup
+# One-time: link a wallet and save its API creds to .env
+python -m auth.setup                  # the "main" wallet
+python -m auth.setup --profile alice  # an additional wallet (see configs/profiles.py)
 ```
 
-`auth.setup` prompts for your funder address + private key, derives Polymarket API credentials, and writes them to `.env`. It does not place any orders.
+`auth.setup` prompts for a funder address + private key, derives Polymarket API credentials, and writes them to `.env` under that wallet's own `PROFILE_<ID>_*` keys (never overwriting another wallet's saved creds). It does not place any orders. Each bot fans its trades out across every enabled wallet -- add/remove/configure wallets from the Wallets tab in the GUI, or edit `configs/profiles.py` by hand.
 
 ## Running
 
@@ -38,7 +39,7 @@ Start-Process python -ArgumentList "main.py --live" -WorkingDirectory "C:\Users\
 | Flag | Default | Meaning |
 |---|---|---|
 | `--market` | `btc-5m` | Market config key. See `configs/market_config.py` for the full list. |
-| `--live` | off | Place real orders. Without it, runs in paper mode. Fails fast if `.env` creds are missing/invalid -- never silently falls back to paper. |
+| `--live` | off | Place real orders. Without it, runs in paper mode. Drops any wallet with missing/invalid `.env` creds; fails fast only if *no* enabled wallet ends up usable -- never silently falls back to paper. |
 | `--evaluate-every-seconds` | `4.0` | How often the strategy re-evaluates live state. |
 | `--order-book-poll-seconds` | `1.0` | How often Up/Down best-ask prices refresh. |
 | `--retry-seconds` | `5.0` | Delay before restarting after a failed market session. |
@@ -63,17 +64,17 @@ Unit tests only -- no network calls, no waiting on a real market boundary. Cover
 
 | Package | Owns |
 |---|---|
-| `auth/` | Wallet setup, `.env` credential storage, building the Polymarket `ClobClient` |
-| `configs/` | Static config: which markets exist, timeframe windows, default strategy settings |
-| `bot/` | Orchestration: the always-on loop, one market session, heartbeat evaluation, logging |
+| `auth/` | Multi-wallet credential storage (`.env`, keyed by `profile_id`), building the Polymarket `ClobClient` |
+| `configs/` | Static config: which markets exist, timeframe windows, default strategy settings, the bot manifest (`instances.py`) and wallet manifest (`profiles.py`) |
+| `bot/` | Orchestration: the always-on loop, one market session (including the per-wallet trade fan-out), heartbeat evaluation, logging |
 | `market/` | Live market data: Gamma slug/token lookup, CLOB order books, Chainlink/RTDS price feed, listeners |
-| `strategies/` | Trading logic (`PolinaStrategy`) -- turns a market snapshot into a trade signal or nothing |
-| `trading/` | Turns a trade signal into an order: session rules/gating, execution (paper vs. live), risk settings, and the self-computed/backfilled outcome history (`trading/outcome_catalog/`) |
+| `strategies/` | Trading logic (`PolinaStrategy`, `CandleStreakStrategy`) -- turns a market snapshot into a trade signal or nothing, wallet-agnostic |
+| `trading/` | Turns a trade signal into per-wallet orders: session rules/gating, execution (paper vs. live), per-wallet risk settings, and the self-computed/backfilled outcome history (`trading/outcome_catalog/`) |
 | `ui/` | Tkinter GUI -- launches the bot as a subprocess, never imports its orchestration code directly |
 | `tests/` | Pytest unit tests -- no network, no real waiting |
 
 ## Known gotchas
 
-- **Wallet signature type is hardcoded**, not read from `.env`: `auth/clob_client.py` (`SIGNATURE_TYPE`). Values: `0`=EOA, `1`=Polymarket Proxy, `2`=Polymarket Gnosis Safe, `3`=smart-contract wallet/vault (`POLY_1271`). Wrong value shows up as spurious "insufficient balance" errors because the client checks the wrong address.
+- **A wallet's signature type is per-profile**, not hardcoded: `trading/profiles.py::Profile.signature_type` (default `auth/clob_client.py::DEFAULT_SIGNATURE_TYPE`). Values: `0`=EOA, `1`=Polymarket Proxy, `2`=Polymarket Gnosis Safe, `3`=smart-contract wallet/vault (`POLY_1271`). Wrong value for a wallet shows up as spurious "insufficient balance" errors on that wallet's trades because the client checks the wrong address.
 - **`ActiveWindow` bounds are seconds *elapsed since the session started*, not wall-clock time.** `configs/timeframe_config.py`'s `5m` entry (`ActiveWindow("04:00", "05:00")`) means trading is only allowed in the last 60 seconds of each 5-minute window, not once a day. See `trading/session_rules.py:is_inside_active_window`.
 - **`market/fetcher.py` is legacy/debug-only** (one-shot snapshot tool, run standalone via `python -m market.fetcher`). It is not part of the live trading path.

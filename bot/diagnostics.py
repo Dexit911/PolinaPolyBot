@@ -33,7 +33,7 @@ def record_post_entry_tick(
     No-op if no trade has been recorded yet this session, or if the live
     feeds the strategy relies on aren't available right now.
     """
-    entry = session_state.entry
+    entry = session_state.any_entry
     if entry is None:
         return
 

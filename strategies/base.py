@@ -13,25 +13,6 @@ class BaseStrategy(ABC):
     required_live_feeds: frozenset[LiveFeed]
 
     @property
-    def has_open_trade_cycle(self) -> bool:
-        """True while this strategy is mid-cycle and must keep holding
-        the shared trading slot (see trading/funds::TradingSlotArbiter)
-        across session boundaries -- e.g. a martingale recovery that isn't
-        done until it wins or gives up. bot/runner.py checks this right
-        after a session resolves: if False, the slot is released for the
-        next bot in priority order; if True, this bot keeps it into the
-        next session.
-
-        Default False -- most strategies (e.g. PolinaStrategy) place at
-        most one trade per session with no cross-session recovery, so the
-        slot is held only from that trade's fill to its own resolution.
-        Same declarative, open-to-every-strategy shape as required_
-        live_feeds: a strategy that needs different slot-holding behavior
-        overrides this rather than the loop special-casing it by name.
-        """
-        return False
-
-    @property
     def required_history_depth(self) -> int:
         """How many resolved past outcomes (market.market_history) this
         strategy needs. 0 by default -- most strategies never read history
@@ -93,22 +74,15 @@ class BaseStrategy(ABC):
         """
         return None
 
-    def on_order_result(self, *, submitted: bool, slot_denied: bool = False) -> None:
+    def on_order_result(self, *, submitted: bool) -> None:
         """Called once per order evaluate() actually proposed (i.e. only
         when StrategyResult.order was not None), right after
         bot/session/execute_signal.py finished trying to act on it.
-        submitted=True only when the executor confirms the order actually
-        went through; False for every other reason it didn't -- a
-        slippage guard blocking it, the shared trading slot being denied,
-        or the executor itself rejecting it (see trading/execution.py::
-        ExecutionResult.success). slot_denied is True only for the
-        shared-trading-slot-denied case (trading/funds::TradingSlotArbiter
-        .try_claim returning granted=False) -- always False when submitted
-        is True. It can only ever fire for a decision that has never held
-        the slot (once granted, the arbiter treats every later claim from
-        the same bot_id as "already holding", never denied), so it's a
-        reliable signal that this decision made zero progress, not a
-        genuine in-flight retry.
+        submitted=True when at least one enabled wallet actually filled
+        the order (see bot/session/execute_signal.py's fan-out); False
+        when every wallet either declined it (its own balance/risk rules
+        blocked it) or the executor itself rejected it (see
+        trading/execution.py::ExecutionResult.success).
 
         Default no-op -- most strategies (e.g. PolinaStrategy) place at
         most one trade per session with no cross-session memory of it, so
@@ -119,12 +93,8 @@ class BaseStrategy(ABC):
         Only override this if the strategy must not treat "decided to
         bet" as "the bet happened" -- e.g. CandleStreakStrategy, which
         would otherwise start reading a future window's outcome as
-        confirming or denying a bet that was never placed. It also uses
-        plain submitted=False (slot_denied=False) to keep retrying the
-        same decision on the very next heartbeat instead of waiting for
-        the next session, since a missed real-money entry can't just be
-        silently dropped -- but treats slot_denied=True differently (see
-        CandleStreakStrategy.on_order_result), since indefinitely holding
-        a decision hostage to another bot's cycle is a queue, not a retry.
+        confirming or denying a bet that was never placed, and instead
+        keeps retrying the same decision on the very next heartbeat since
+        a missed real-money entry can't just be silently dropped.
         """
         return None

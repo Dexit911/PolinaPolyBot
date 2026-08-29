@@ -18,6 +18,7 @@ from trading import trade_history as trade_history_module
 from trading.trade_history import (
     SessionRecord,
     TradeHistory,
+    compute_pnl_usd_from_exit,
     pending_records,
     update_resolved_outcome,
 )
@@ -36,6 +37,8 @@ def _record(
     market_key=None,
     record_id=None,
     entered_at_ms=None,
+    exit_price=None,
+    close_reason=None,
 ):
     return SessionRecord(
         market_slug=market_slug,
@@ -52,6 +55,8 @@ def _record(
         market_key=market_key,
         record_id=record_id,
         entered_at_ms=entered_at_ms,
+        exit_price=exit_price,
+        close_reason=close_reason,
     )
 
 
@@ -218,6 +223,62 @@ def test_pending_records_returns_only_unresolved():
     resolved = _record(resolved_outcome=Outcome.UP, won=True, pnl_usd=Decimal("1"))
     history = TradeHistory(records=[pending, resolved])
     assert pending_records(history) == [pending]
+
+
+def test_pending_records_excludes_bracket_closed_rows():
+    """A row closed early by a take-profit/stop-loss (bot/settlement.py::
+    settle_bracket_fill) has resolved_outcome=None forever -- it never
+    needs Gamma -- so without the close_reason check it would look
+    pending to trading/pending_resolution.py forever too.
+    """
+    still_pending = _record(resolved_outcome=None)
+    bracket_closed = _record(
+        resolved_outcome=None,
+        won=True,
+        pnl_usd=Decimal("1"),
+        exit_price=Decimal("0.6"),
+        close_reason="take_profit",
+    )
+    history = TradeHistory(records=[still_pending, bracket_closed])
+    assert pending_records(history) == [still_pending]
+
+
+def test_session_record_json_round_trip_preserves_bracket_close_fields():
+    record = _record(
+        outcome_held=Outcome.UP,
+        resolved_outcome=None,
+        won=True,
+        pnl_usd=Decimal("1.25"),
+        exit_price=Decimal("0.625"),
+        close_reason="stop_loss",
+    )
+    restored = SessionRecord.from_json_dict(record.to_json_dict())
+    assert restored == record
+    assert restored.exit_price == Decimal("0.625")
+    assert restored.close_reason == "stop_loss"
+
+
+def test_compute_pnl_usd_from_exit_profit_on_price_rise():
+    profit = compute_pnl_usd_from_exit(
+        entry_price=Decimal("0.5"), exit_price=Decimal("0.6"), amount_usd=Decimal("10")
+    )
+    # 10 / 0.5 = 20 shares bought, sold at 0.6 = 12, net +2.
+    assert profit == Decimal("2")
+
+
+def test_compute_pnl_usd_from_exit_loss_on_price_drop():
+    loss = compute_pnl_usd_from_exit(
+        entry_price=Decimal("0.5"), exit_price=Decimal("0.4"), amount_usd=Decimal("10")
+    )
+    # 20 shares sold at 0.4 = 8, net -2.
+    assert loss == Decimal("-2")
+
+
+def test_compute_pnl_usd_from_exit_zero_entry_price_is_total_loss():
+    loss = compute_pnl_usd_from_exit(
+        entry_price=Decimal("0"), exit_price=Decimal("0.4"), amount_usd=Decimal("10")
+    )
+    assert loss == Decimal("-10")
 
 
 def test_update_resolved_outcome_retries_through_transient_permission_error(

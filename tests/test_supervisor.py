@@ -1,10 +1,12 @@
 """Tests for bot/supervisor.py: failure isolation and shutdown across
-multiple bot instances sharing one process.
+multiple bot instances sharing one process and fanning out across
+multiple wallets.
 
 Fakes out run_bot_loop/build_strategy/get_market_config/OutcomeCatalog/
 snapshot_path_for_bot -- only supervisor's own task-management logic
 (one task per instance, a crash doesn't take down the others, cancellation
-tears everything down) is under test here, not real trading behavior.
+tears everything down, one ProfileRuntime bundle per enabled wallet) is
+under test here, not real trading behavior.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ from bot.supervisor import run_all_bots
 from configs.polina_config import DEFAULT_POLINA_SETTINGS
 from trading.funds import PortfolioBankSettings
 from trading.instances import BotInstance
+from trading.profiles import Profile
 from trading.risk_rules import RiskSettings
 
 _TEST_BANK_SETTINGS = PortfolioBankSettings(starting_balance_usd=Decimal("100"))
@@ -39,6 +42,18 @@ def _instance(bot_id: str, market_key: str) -> BotInstance:
         strategy_key="polina",
         max_consecutive_losses=None,
         strategy_settings=DEFAULT_POLINA_SETTINGS,
+    )
+
+
+def _profile(profile_id: str = "main") -> Profile:
+    return Profile(
+        profile_id=profile_id,
+        display_name=profile_id,
+        enabled=True,
+        signature_type=3,
+        max_trade_usd=Decimal("10"),
+        risk_settings=RiskSettings(enabled=False),
+        portfolio_bank_settings=_TEST_BANK_SETTINGS,
     )
 
 
@@ -89,10 +104,9 @@ def _patch_supervisor_deps(monkeypatch, run_bot_loop_fake) -> _FakeHub:
 async def test_one_bot_crashing_does_not_stop_the_others(monkeypatch):
     ran: list[str] = []
 
-    async def fake_run_bot_loop(*, bot_id, arbiter, **kwargs):
+    async def fake_run_bot_loop(*, bot_id, profile_runtimes, **kwargs):
         ran.append(bot_id)
         if bot_id == "crasher":
-            await arbiter.try_claim(bot_id)
             raise RuntimeError("boom")
         # The healthy bot just "finishes" its run for this test.
         return
@@ -103,60 +117,68 @@ async def test_one_bot_crashing_does_not_stop_the_others(monkeypatch):
 
     await run_all_bots(
         instances,
-        executor=_FakeExecutor(),
+        profiles=[_profile()],
+        executors={"main": _FakeExecutor()},
         trade_history=object(),
-        risk_settings=RiskSettings(enabled=False),
-        portfolio_bank_settings=_TEST_BANK_SETTINGS,
         listener_config=object(),
         evaluate_every_seconds=4.0,
-        arbitration_seconds=0.01,
     )
 
     assert set(ran) == {"crasher", "healthy"}
 
 
 @async_test
-async def test_crashed_bot_releases_the_slot_it_held(monkeypatch):
-    captured_arbiter = {}
+async def test_every_bot_gets_every_enabled_wallets_runtime(monkeypatch):
+    captured: dict[str, set[str]] = {}
 
-    async def fake_run_bot_loop(*, bot_id, arbiter, **kwargs):
-        captured_arbiter["arbiter"] = arbiter
-        if bot_id == "crasher":
-            await arbiter.try_claim(bot_id)
-            raise RuntimeError("boom")
-        return
+    async def fake_run_bot_loop(*, bot_id, profile_runtimes, **kwargs):
+        captured[bot_id] = set(profile_runtimes)
 
     _patch_supervisor_deps(monkeypatch, fake_run_bot_loop)
 
-    instances = [_instance("crasher", "btc-5m"), _instance("healthy", "eth-5m")]
+    instances = [_instance("a", "btc-5m"), _instance("b", "eth-5m")]
 
     await run_all_bots(
         instances,
-        executor=_FakeExecutor(),
+        profiles=[_profile("alice"), _profile("bob")],
+        executors={"alice": _FakeExecutor(), "bob": _FakeExecutor()},
         trade_history=object(),
-        risk_settings=RiskSettings(enabled=False),
-        portfolio_bank_settings=_TEST_BANK_SETTINGS,
         listener_config=object(),
         evaluate_every_seconds=4.0,
-        arbitration_seconds=0.01,
     )
 
-    assert captured_arbiter["arbiter"].holder_id() is None
+    assert captured == {"a": {"alice", "bob"}, "b": {"alice", "bob"}}
 
 
 @async_test
 async def test_no_enabled_instances_returns_without_error(monkeypatch):
-    async def fake_run_bot_loop(*, bot_id, arbiter, **kwargs):  # pragma: no cover
+    async def fake_run_bot_loop(*, bot_id, profile_runtimes, **kwargs):  # pragma: no cover
         raise AssertionError("should never be called")
 
     _patch_supervisor_deps(monkeypatch, fake_run_bot_loop)
 
     await run_all_bots(
         [],
-        executor=_FakeExecutor(),
+        profiles=[_profile()],
+        executors={"main": _FakeExecutor()},
         trade_history=object(),
-        risk_settings=RiskSettings(enabled=False),
-        portfolio_bank_settings=_TEST_BANK_SETTINGS,
+        listener_config=object(),
+        evaluate_every_seconds=4.0,
+    )
+
+
+@async_test
+async def test_no_enabled_profiles_returns_without_error(monkeypatch):
+    async def fake_run_bot_loop(*, bot_id, profile_runtimes, **kwargs):  # pragma: no cover
+        raise AssertionError("should never be called")
+
+    _patch_supervisor_deps(monkeypatch, fake_run_bot_loop)
+
+    await run_all_bots(
+        [_instance("a", "btc-5m")],
+        profiles=[],
+        executors={},
+        trade_history=object(),
         listener_config=object(),
         evaluate_every_seconds=4.0,
     )
@@ -175,7 +197,7 @@ async def test_cancelling_run_all_bots_cancels_every_task(monkeypatch):
     both_started = asyncio.Event()
     cancelled: list[str] = []
 
-    async def fake_run_bot_loop(*, bot_id, arbiter, **kwargs):
+    async def fake_run_bot_loop(*, bot_id, profile_runtimes, **kwargs):
         started_ids.add(bot_id)
         if len(started_ids) == 2:
             both_started.set()
@@ -191,13 +213,11 @@ async def test_cancelling_run_all_bots_cancels_every_task(monkeypatch):
     task = asyncio.create_task(
         run_all_bots(
             instances,
-            executor=_FakeExecutor(),
+            profiles=[_profile()],
+            executors={"main": _FakeExecutor()},
             trade_history=object(),
-            risk_settings=RiskSettings(enabled=False),
-            portfolio_bank_settings=_TEST_BANK_SETTINGS,
             listener_config=object(),
             evaluate_every_seconds=4.0,
-            arbitration_seconds=0.01,
         )
     )
 
@@ -220,7 +240,7 @@ async def test_prewarms_rtds_connections_for_every_configured_market(monkeypatch
     """
     from configs.market_config import MARKET_CONFIGS
 
-    async def fake_run_bot_loop(*, bot_id, arbiter, **kwargs):
+    async def fake_run_bot_loop(*, bot_id, profile_runtimes, **kwargs):
         return
 
     hub = _patch_supervisor_deps(monkeypatch, fake_run_bot_loop)
@@ -229,13 +249,11 @@ async def test_prewarms_rtds_connections_for_every_configured_market(monkeypatch
 
     await run_all_bots(
         instances,
-        executor=_FakeExecutor(),
+        profiles=[_profile()],
+        executors={"main": _FakeExecutor()},
         trade_history=object(),
-        risk_settings=RiskSettings(enabled=False),
-        portfolio_bank_settings=_TEST_BANK_SETTINGS,
         listener_config=object(),
         evaluate_every_seconds=4.0,
-        arbitration_seconds=0.01,
     )
 
     assert len(hub.subscribed_configs) == len(MARKET_CONFIGS)
@@ -244,17 +262,16 @@ async def test_prewarms_rtds_connections_for_every_configured_market(monkeypatch
 
 @async_test
 async def test_prewarm_is_skipped_when_no_instances_are_enabled(monkeypatch):
-    async def fake_run_bot_loop(*, bot_id, arbiter, **kwargs):  # pragma: no cover
+    async def fake_run_bot_loop(*, bot_id, profile_runtimes, **kwargs):  # pragma: no cover
         raise AssertionError("should never be called")
 
     hub = _patch_supervisor_deps(monkeypatch, fake_run_bot_loop)
 
     await run_all_bots(
         [],
-        executor=_FakeExecutor(),
+        profiles=[_profile()],
+        executors={"main": _FakeExecutor()},
         trade_history=object(),
-        risk_settings=RiskSettings(enabled=False),
-        portfolio_bank_settings=_TEST_BANK_SETTINGS,
         listener_config=object(),
         evaluate_every_seconds=4.0,
     )

@@ -98,8 +98,8 @@ def _log_anchor_event(level: int, event: str, **fields: object) -> None:
 class PriceService:
     """Constructed once per process (see bot/supervisor.py) and threaded
     down through bot/runner.py -> bot/session/run.py + bot/session/
-    prepare.py, the same way trading/funds's BalanceService/
-    TradingSlotArbiter are already shared across every bot.
+    prepare.py, the same way trading/profiles.py's per-wallet
+    ProfileRuntime bundles are already shared across every bot.
     """
 
     def __init__(

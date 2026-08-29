@@ -1,8 +1,10 @@
+import argparse
+
 from auth.credentials import ClientCredentials, save_credentials
 from auth.clob_client import build_client, create_api_credentials
 
 
-def setup_client():
+def setup_client(profile_id: str = "main"):
     funder_address = input("Funder address: ").strip()
     private_key = input("Private key: ").strip()
 
@@ -22,15 +24,26 @@ def setup_client():
         api_passphrase=api_credentials.api_passphrase,
     )
 
-    saved_path = save_credentials(credentials)
+    saved_path = save_credentials(credentials, profile_id)
 
     client = build_client(credentials)
 
-    print(f"Credentials saved to: {saved_path}")
+    print(f"Credentials for profile {profile_id!r} saved to: {saved_path}")
     print("Authenticated ClobClient created successfully")
 
     return client
 
 
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--profile",
+        default="main",
+        help="Wallet profile id to save these credentials under (see configs/profiles.py).",
+    )
+    return parser.parse_args()
+
+
 if __name__ == "__main__":
-    setup_client()
+    args = _parse_args()
+    setup_client(args.profile)

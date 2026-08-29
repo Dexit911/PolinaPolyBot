@@ -50,7 +50,9 @@ def _pending_record(*, market_slug, bot_id=None, record_id=None) -> SessionRecor
     )
 
 
-def _traded_pending_record(*, market_slug, outcome_held, bot_id=None, record_id=None) -> SessionRecord:
+def _traded_pending_record(
+    *, market_slug, outcome_held, bot_id=None, record_id=None, profile_id=None
+) -> SessionRecord:
     return SessionRecord(
         market_slug=market_slug,
         resolved_at_ms=1,
@@ -60,6 +62,7 @@ def _traded_pending_record(*, market_slug, outcome_held, bot_id=None, record_id=
         amount_usd=Decimal("5"),
         bot_id=bot_id,
         record_id=record_id,
+        profile_id=profile_id,
     )
 
 
@@ -158,7 +161,11 @@ async def test_late_confirmed_loss_still_trips_live_loss_guard(monkeypatch, tmp_
     still count once this retry confirms it, not be silently dropped.
     """
     record = _traded_pending_record(
-        market_slug="btc-updown-5m-100", outcome_held=Outcome.UP, bot_id="btc-5m-bot", record_id="r1"
+        market_slug="btc-updown-5m-100",
+        outcome_held=Outcome.UP,
+        bot_id="btc-5m-bot",
+        record_id="r1",
+        profile_id="main",
     )
     history = TradeHistory(records=[record])
 
@@ -174,7 +181,7 @@ async def test_late_confirmed_loss_still_trips_live_loss_guard(monkeypatch, tmp_
         history,
         bot_id="btc-5m-bot",
         strategy=_StubStrategy(),
-        live_loss_guard=guard,
+        live_loss_guards={"main": guard},
         path=tmp_path / "trade_history.jsonl",
     )
 
@@ -184,7 +191,11 @@ async def test_late_confirmed_loss_still_trips_live_loss_guard(monkeypatch, tmp_
 @async_test
 async def test_late_confirmed_win_does_not_trip_live_loss_guard(monkeypatch, tmp_path):
     record = _traded_pending_record(
-        market_slug="btc-updown-5m-100", outcome_held=Outcome.UP, bot_id="btc-5m-bot", record_id="r1"
+        market_slug="btc-updown-5m-100",
+        outcome_held=Outcome.UP,
+        bot_id="btc-5m-bot",
+        record_id="r1",
+        profile_id="main",
     )
     history = TradeHistory(records=[record])
 
@@ -200,7 +211,7 @@ async def test_late_confirmed_win_does_not_trip_live_loss_guard(monkeypatch, tmp
         history,
         bot_id="btc-5m-bot",
         strategy=_StubStrategy(),
-        live_loss_guard=guard,
+        live_loss_guards={"main": guard},
         path=tmp_path / "trade_history.jsonl",
     )
 

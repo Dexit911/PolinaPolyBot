@@ -1,4 +1,5 @@
-"""Credentials tab: derives Polymarket API creds and saves them to .env.
+"""Credentials widget: derives Polymarket API creds and saves them to
+.env for one wallet profile.
 
 auth.clob_client.create_api_credentials() blocks on real network I/O (it
 calls the Polymarket CLOB to derive/create the API key), so it always runs
@@ -6,6 +7,11 @@ in a background thread here -- never on the Tk thread. The worker thread
 touches no widgets; it only puts a result onto a plain queue.Queue, and a
 root.after() poll reads it back on the Tk thread to actually update
 anything.
+
+Embedded inside a selected wallet's own edit panel (ui/tabs/wallets_tab.py)
+rather than a standalone GLOBAL tab -- credentials are per-wallet now, so
+set_profile_id() repoints this widget at a different wallet the same way
+ui/tabs/bot_tabs.py's widgets repoint via set_bot_id().
 """
 
 from __future__ import annotations
@@ -25,7 +31,11 @@ _POLL_INTERVAL_MS = 150
 class CredentialsTab(ttk.Frame):
     def __init__(self, parent: tk.Widget) -> None:
         super().__init__(parent, padding=12)
+        self._profile_id: str | None = None
         self._build()
+
+    def set_profile_id(self, profile_id: str) -> None:
+        self._profile_id = profile_id
         self.refresh_status()
 
     def _build(self) -> None:
@@ -51,8 +61,11 @@ class CredentialsTab(ttk.Frame):
         )
 
     def refresh_status(self) -> None:
+        if self._profile_id is None:
+            self._status_var.set("")
+            return
         try:
-            creds = load_credentials(".env")
+            creds = load_credentials(self._profile_id, ".env")
         except FileNotFoundError:
             self._status_var.set(t("No credentials saved yet."))
             return
@@ -65,6 +78,8 @@ class CredentialsTab(ttk.Frame):
         self._status_var.set(t("Credentials found (funder {masked}).", masked=masked))
 
     def _on_derive_click(self) -> None:
+        if self._profile_id is None:
+            return
         funder = self._funder_entry.get().strip()
         private_key = self._private_key_entry.get().strip()
 
@@ -87,13 +102,26 @@ class CredentialsTab(ttk.Frame):
                 result_queue.put(("error", exc))
 
         threading.Thread(target=worker, daemon=True).start()
-        self.after(_POLL_INTERVAL_MS, lambda: self._poll_derive(result_queue, funder, private_key))
+        profile_id = self._profile_id
+        self.after(
+            _POLL_INTERVAL_MS,
+            lambda: self._poll_derive(result_queue, profile_id, funder, private_key),
+        )
 
-    def _poll_derive(self, result_queue: "queue.Queue[tuple[str, object]]", funder: str, private_key: str) -> None:
+    def _poll_derive(
+        self,
+        result_queue: "queue.Queue[tuple[str, object]]",
+        profile_id: str,
+        funder: str,
+        private_key: str,
+    ) -> None:
         try:
             kind, payload = result_queue.get_nowait()
         except queue.Empty:
-            self.after(_POLL_INTERVAL_MS, lambda: self._poll_derive(result_queue, funder, private_key))
+            self.after(
+                _POLL_INTERVAL_MS,
+                lambda: self._poll_derive(result_queue, profile_id, funder, private_key),
+            )
             return
 
         self._derive_button.configure(state="normal")
@@ -110,7 +138,7 @@ class CredentialsTab(ttk.Frame):
             api_secret=api_creds.api_secret,
             api_passphrase=api_creds.api_passphrase,
         )
-        save_credentials(credentials, ".env")
+        save_credentials(credentials, profile_id, ".env")
         self._private_key_entry.delete(0, "end")
         self._status_var.set(t("Credentials saved to .env."))
         self.refresh_status()

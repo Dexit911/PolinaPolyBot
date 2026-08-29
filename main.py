@@ -11,10 +11,7 @@ from bot.logging_setup import TRADE_LOGGER_NAME, configure_logging, log_trade_ev
 from bot.process_lock import BotAlreadyRunningError, ProcessLock
 from bot.supervisor import run_all_bots
 from configs.market_config import MARKET_CONFIGS
-from configs.portfolio_bank_config import DEFAULT_PORTFOLIO_BANK_SETTINGS
-from configs.risk_config import DEFAULT_RISK_SETTINGS
 from configs.telegram_config import DEFAULT_TELEGRAM_SETTINGS
-from configs.trading_config import DEFAULT_TRADING_SETTINGS
 from market.listeners import ListenerConfig
 from notifications.config import resolve_telegram_settings
 from notifications.handler import TelegramLogHandler
@@ -28,6 +25,7 @@ from trading.instances import (
     enabled_instances,
     validate_instances,
 )
+from trading.profiles import Profile, default_profile_from_legacy_configs, enabled_profiles
 from trading.trade_history import load_trade_history
 
 
@@ -80,19 +78,51 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def build_executor(*, live: bool) -> TradeExecutor:
+def build_executor(*, live: bool, profile: Profile) -> TradeExecutor:
     if not live:
         return PaperExecutor()
 
-    credentials = load_credentials(".env")
-    client = build_client(credentials)
-    live_executor = LiveExecutor(client, DEFAULT_TRADING_SETTINGS.max_live_trade_usd)
-    # Wrapped even when DEFAULT_RISK_SETTINGS.switch_to_paper_after_losses
-    # is off -- trading/funds::LiveLossGuard (constructed by bot/
-    # supervisor.py) is what decides whether to ever call trip_to_paper(),
-    # this just makes the escape hatch available
-    # whenever real money is actually at risk (never when paper).
+    credentials = load_credentials(profile.profile_id, ".env")
+    client = build_client(credentials, signature_type=profile.signature_type)
+    live_executor = LiveExecutor(client, profile.max_trade_usd)
+    # Wrapped even when profile.risk_settings.switch_to_paper_after_losses
+    # is off -- trading/funds::LiveLossGuard (one per wallet, constructed
+    # by bot/supervisor.py) is what decides whether to ever call
+    # trip_to_paper(), this just makes the escape hatch available whenever
+    # real money is actually at risk (never when paper).
     return SwitchableExecutor(live_executor, PaperExecutor())
+
+
+def build_executors(*, live: bool, profiles: list[Profile]) -> dict[str, TradeExecutor]:
+    """One executor per enabled wallet. A wallet whose credentials are
+    missing/invalid under --live is dropped from the returned dict (and
+    loudly logged) rather than aborting the whole run -- a different
+    wallet's own bad .env entry shouldn't stop every other wallet's bots
+    from trading. Only raises SystemExit if *no* wallet ends up usable
+    while --live was requested, preserving today's fail-fast contract for
+    the common single-wallet case.
+    """
+    executors: dict[str, TradeExecutor] = {}
+    for profile in profiles:
+        try:
+            executors[profile.profile_id] = build_executor(live=live, profile=profile)
+        except (FileNotFoundError, ValueError) as exc:
+            log_trade_event(
+                f"Wallet {profile.profile_id!r}: {exc} -- its trades will be skipped this run",
+                event="wallet_credentials_missing",
+                level=logging.ERROR,
+                profile_id=profile.profile_id,
+            )
+
+    if live and not executors:
+        log_trade_event(
+            "No enabled wallet has valid --live credentials -- refusing to start.",
+            event="startup_blocked",
+            level=logging.ERROR,
+        )
+        raise SystemExit(1)
+
+    return executors
 
 
 def setup_telegram_notifications() -> TelegramNotifier | None:
@@ -139,6 +169,21 @@ def resolve_instances(args: argparse.Namespace) -> list[BotInstance]:
     return enabled_instances(BOT_INSTANCES)
 
 
+def resolve_profiles() -> list[Profile]:
+    """The wallet manifest -- independent of resolve_instances(), since a
+    wallet is never tied to one bot (see trading/profiles.py). Falls back
+    to a single synthesized "main" wallet if configs/profiles.py hasn't
+    been created yet (a pre-migration install; it's only ever created by
+    the UI, see ui/profiles_store.py).
+    """
+    try:
+        from configs.profiles import PROFILES
+    except ImportError:
+        return [default_profile_from_legacy_configs()]
+
+    return enabled_profiles(PROFILES)
+
+
 async def main() -> None:
     """Parse CLI options, build shared dependencies, and run every
     configured bot instance until the process is cancelled.
@@ -160,16 +205,20 @@ async def main() -> None:
     ledger_watcher_task: asyncio.Task[None] | None = None
     try:
         instances = resolve_instances(args)
+        profiles = resolve_profiles()
         listener_config = ListenerConfig(
             order_book_poll_seconds=args.order_book_poll_seconds,
         )
-        executor = build_executor(live=args.live)
+        executors = build_executors(live=args.live, profiles=profiles)
+        # Wallets that failed to build an executor (see build_executors)
+        # don't participate in this run's fan-out at all.
+        profiles = [p for p in profiles if p.profile_id in executors]
 
         # Persisted ledger, shared across every bot instance -- Stats tab
         # only (see trading/trade_history.py). Each SessionRecord carries
-        # its own bot_id, so one shared file is safe with one process
-        # writing it (bot/supervisor.py runs every bot on this same event
-        # loop, never a second process).
+        # its own bot_id/profile_id, so one shared file is safe with one
+        # process writing it (bot/supervisor.py runs every bot on this
+        # same event loop, never a second process).
         trade_history = load_trade_history()
 
         # Watches the same ledger file for newly-resolved trades and
@@ -179,16 +228,15 @@ async def main() -> None:
         # isn't configured.
         if telegram_notifier is not None:
             ledger_watcher_task = asyncio.create_task(
-                watch_trade_history(telegram_notifier, executor),
+                watch_trade_history(telegram_notifier, executors),
                 name="telegram-ledger-watcher",
             )
 
         await run_all_bots(
             instances,
-            executor=executor,
+            profiles=profiles,
+            executors=executors,
             trade_history=trade_history,
-            risk_settings=DEFAULT_RISK_SETTINGS,
-            portfolio_bank_settings=DEFAULT_PORTFOLIO_BANK_SETTINGS,
             listener_config=listener_config,
             evaluate_every_seconds=args.evaluate_every_seconds,
             retry_seconds=args.retry_seconds,

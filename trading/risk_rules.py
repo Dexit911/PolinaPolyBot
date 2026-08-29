@@ -174,7 +174,7 @@ def update_risk_state_after_session(
     no trade was placed this session, or the outcome couldn't be
     determined.
     """
-    entry = session_state.entry
+    entry = session_state.any_entry
     if entry is None:
         return
 

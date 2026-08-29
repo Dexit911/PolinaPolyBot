@@ -13,7 +13,8 @@ import aiohttp
 
 from configs.market_config import MarketConfig
 from market.api import REQUEST_TIMEOUT, to_decimal
-from market.clob import best_ask, get_order_book
+from market.clob import best_ask, best_bid, get_order_book
+from market.gamma import get_market_for_start, get_outcome_tokens
 from market.live_feeds import LiveFeed
 from market.rtds import run_rtds_connection_loop
 from market.state import LiveMarketState
@@ -193,6 +194,64 @@ async def run_order_book_updater(
             await asyncio.sleep(listener_config.order_book_poll_seconds)
 
 
+async def run_next_market_book_listener(
+        state: LiveMarketState,
+        config: MarketConfig,
+        listener_config: ListenerConfig,
+) -> None:
+    """Polls the *next* window's order book (both outcomes' best bid)
+    while the current window is still running -- see LiveFeed.
+    NEXT_MARKET_BOOK / strategies/nastradamus.py.
+
+    Resolves the next window's own token IDs once via Gamma (market/
+    gamma.py::get_market_for_start), independently of bot/runner.py's own
+    next-window prep task -- that one exists for anchor-price boundary
+    capture (see FEEDS_REQUIRING_BOUNDARY_PREP) and is never threaded into
+    a currently-running session, so this listener does its own, separate
+    lookup rather than depending on it.
+    """
+    connector = aiohttp.TCPConnector(limit=10, ttl_dns_cache=300)
+    async with aiohttp.ClientSession(
+            timeout=REQUEST_TIMEOUT,
+            connector=connector,
+    ) as session:
+        next_start_ts = state.market_window_end
+        try:
+            market, _start_ts, _server_time = await get_market_for_start(
+                session, config, next_start_ts
+            )
+            tokens, _gamma_prices = get_outcome_tokens(market)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception(
+                "Next-market book listener: could not resolve next window's tokens; "
+                "giving up for this session"
+            )
+            return
+
+        next_slug = str(market.get("_resolved_slug") or config.slug_for_start(next_start_ts))
+        up_token_id = tokens["up"]
+        down_token_id = tokens["down"]
+        state.update_next_market(next_slug, up_token_id, down_token_id)
+
+        while not state.is_finished(int(time.time())):
+            try:
+                up_book = await get_order_book(session, up_token_id)
+                down_book = await get_order_book(session, down_token_id)
+                state.update_next_market_book(
+                    _optional_decimal(best_bid(up_book), "next_up_best_bid"),
+                    _optional_decimal(best_bid(down_book), "next_down_best_bid"),
+                    _book_timestamp_ms(up_book),
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Next-market book listener failed; retrying next poll")
+
+            await asyncio.sleep(listener_config.order_book_poll_seconds)
+
+
 async def run_current_price_from_hub(
         state: LiveMarketState,
         config: MarketConfig,
@@ -250,6 +309,14 @@ def start_market_listeners(
             asyncio.create_task(
                 run_order_book_updater(state, required, listener_config),
                 name=f"{config.key} order-book updater",
+            )
+        )
+
+    if LiveFeed.NEXT_MARKET_BOOK in required:
+        tasks.append(
+            asyncio.create_task(
+                run_next_market_book_listener(state, config, listener_config),
+                name=f"{config.key} next-market book listener",
             )
         )
 

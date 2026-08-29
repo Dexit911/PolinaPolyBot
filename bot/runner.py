@@ -8,6 +8,7 @@ the strategy itself and does not know how orders work.
 import asyncio
 import contextlib
 import logging
+from collections.abc import Mapping
 from pathlib import Path
 
 from bot.heartbeat import strategy_live_feeds, strategy_requires_boundary_prep
@@ -22,8 +23,6 @@ from market.price_service import PriceService
 from market.state import LiveMarketState
 from strategies.base import BaseStrategy
 from strategies.types import Outcome
-from trading.execution import TradeExecutor
-from trading.funds import BalanceService, LiveLossGuard, PortfolioBank, TradingSlotArbiter
 from trading.outcome_catalog import (
     OutcomeCatalog,
     backfill_outcome_catalog,
@@ -34,6 +33,7 @@ from trading.outcome_catalog.ui_snapshot import (
     save_outcome_catalog_snapshot,
 )
 from trading.pending_resolution import retry_pending_resolutions
+from trading.profiles import ProfileRuntime
 from trading.risk_rules import check_loss_limit
 from trading.risk_state import RiskState
 from trading.schedule import ScheduleConfig
@@ -77,12 +77,9 @@ async def run_bot_loop(
     evaluate_every_seconds: float,
     listener_config: ListenerConfig,
     price_service: PriceService,
-    executor: TradeExecutor,
     trade_history: TradeHistory,
     outcome_catalog: OutcomeCatalog,
-    arbiter: TradingSlotArbiter,
-    balance_service: BalanceService,
-    bank: PortfolioBank,
+    profile_runtimes: Mapping[str, ProfileRuntime],
     bot_id: str,
     retry_seconds: float = 5.0,
     strategy_key: str | None = None,
@@ -90,7 +87,6 @@ async def run_bot_loop(
     trading_settings: TradingSettings | None = None,
     schedule: ScheduleConfig | None = None,
     snapshot_path: Path | None = None,
-    live_loss_guard: LiveLossGuard | None = None,
 ) -> None:
     """Keep starting market sessions until the process is cancelled.
 
@@ -113,18 +109,19 @@ async def run_bot_loop(
     settlement.py), so the ledger (shared across bots) can tell whose
     session was whose.
 
-    arbiter/balance_service/price_service/live_loss_guard are shared across
-    every bot in the process (see trading/funds and market/price_service.py)
-    -- this loop only ever calls them, it never constructs them.
+    profile_runtimes/price_service are shared across every bot in the
+    process (see trading/profiles.py and market/price_service.py) -- this
+    loop only ever calls them, it never constructs them. Every enabled
+    wallet in profile_runtimes applies to this bot; there is no
+    per-session gate on any single wallet's balance here (unlike before
+    multi-wallet support) -- each wallet's own floor/ceiling is checked
+    per-trade, inside bot/session/execute_signal.py's fan-out, since
+    there's no longer one wallet a whole session could be gated on.
     price_service is just threaded straight through to
     initialize_market_state()/run_market_session() -- this loop doesn't
     call it directly. max_consecutive_losses is this bot's own circuit-
-    breaker limit (RiskState itself stays per-bot, created fresh below);
-    the wallet floor/ceiling that used to live in this same check is now
-    global, via balance_service.check_global_risk() -- live_loss_guard is
-    the same idea for real-money losing streaks (see trading/funds::
-    LiveLossGuard), fed this bot's resolved result via settle_session()
-    below.
+    breaker limit (RiskState itself stays per-bot, created fresh below) --
+    unrelated to any wallet's own floor/ceiling.
     """
     if retry_seconds <= 0:
         raise ValueError("retry_seconds must be greater than 0")
@@ -210,17 +207,13 @@ async def run_bot_loop(
     while True:
         # Risk circuit breaker: checked once per session-start attempt, not
         # per heartbeat -- see trading/risk_rules.py for why this is a
-        # separate, coarser layer from trading/session_rules.py. Two
-        # independent checks, in the same order as the single combined
-        # function this replaced: the shared wallet's floor/ceiling first
-        # (global, via balance_service's cached balance), then this bot's
-        # own consecutive-loss streak.
-        wallet_check = await balance_service.check_global_risk()
-        risk_check = (
-            wallet_check
-            if not wallet_check.allowed
-            else check_loss_limit(risk_state, max_consecutive_losses)
-        )
+        # separate, coarser layer from trading/session_rules.py. Only this
+        # bot's own consecutive-loss streak gates starting a session at
+        # all -- there's no longer a single wallet's floor/ceiling to gate
+        # a whole session on (see module docstring); each wallet's own
+        # floor/ceiling is checked per-trade instead, inside bot/session/
+        # execute_signal.py's fan-out.
+        risk_check = check_loss_limit(risk_state, max_consecutive_losses)
         if not risk_check.allowed:
             if risk_check.reason != last_risk_block_reason:
                 log_trade_event(
@@ -241,18 +234,19 @@ async def run_bot_loop(
         # resolution.py and trading/pending_resolution.py for why this is a
         # retry instead of a guess. No-op, no network calls, if nothing's
         # pending. Updates the persisted ledger (Stats tab), the strategy's
-        # own on_session_resolved() notification, and live_loss_guard (a
-        # real-money loss that was still pending at settle_session() time
-        # must still count once Gamma confirms it here) -- unrelated to
-        # outcome_catalog, which is fed independently from our own anchor-
-        # price captures (see bot/session/prepare.py::initialize_market_state).
+        # own on_session_resolved() notification, and each resolved
+        # record's own wallet's bank/live_loss_guard (a real-money loss
+        # that was still pending at settle_session() time must still count
+        # once Gamma confirms it here) -- unrelated to outcome_catalog,
+        # which is fed independently from our own anchor-price captures
+        # (see bot/session/prepare.py::initialize_market_state).
         await retry_pending_resolutions(
             trade_history,
             bot_id=bot_id,
             strategy=strategy,
             market_key=market_key,
-            bank=bank,
-            live_loss_guard=live_loss_guard,
+            banks={pid: rt.bank for pid, rt in profile_runtimes.items()},
+            live_loss_guards={pid: rt.live_loss_guard for pid, rt in profile_runtimes.items()},
         )
 
         # Patches any catalog entry a missed RTDS anchor capture left as
@@ -312,12 +306,12 @@ async def run_bot_loop(
                 evaluate_every_seconds=evaluate_every_seconds,
                 listener_config=listener_config,
                 price_service=price_service,
-                executor=executor,
                 live_state=live_state,
                 outcome_catalog=outcome_catalog,
-                arbiter=arbiter,
-                balance_service=balance_service,
+                profile_runtimes=profile_runtimes,
                 bot_id=bot_id,
+                trade_history=trade_history,
+                strategy_key=strategy_key,
                 trading_settings=trading_settings,
                 schedule=schedule,
                 snapshot_path=snapshot_path,
@@ -327,23 +321,12 @@ async def run_bot_loop(
                 session_state=session_state,
                 risk_state=risk_state,
                 trade_history=trade_history,
-                bank=bank,
+                profile_runtimes=profile_runtimes,
                 strategy=strategy,
                 bot_id=bot_id,
                 strategy_key=strategy_key,
                 market_key=market_key,
-                live_loss_guard=live_loss_guard,
             )
-
-            # Give up the shared trading slot once this bot's own cycle is
-            # actually done (see strategies/base.py::BaseStrategy.
-            # has_open_trade_cycle) -- a no-op if this bot never held it
-            # (a blocked bot's session always ends here too). A strategy
-            # still mid-recovery (e.g. CandleStreak doubling) keeps the
-            # slot into its next session instead.
-            if arbiter.holder_id() == bot_id and not strategy.has_open_trade_cycle:
-                await arbiter.release(bot_id)
-                log_trade_event("Trading slot released", event="slot_released")
 
             live_state = await next_state_task if next_state_task is not None else None
 
@@ -352,20 +335,26 @@ async def run_bot_loop(
             # what captures the next window's anchor price and lets the
             # catalog resolve *this* window's outcome (see trading/
             # outcome_catalog/catalog.py::record_anchor_price). A no-op
-            # whenever there's nothing to check: no trade this session, no
-            # guard configured, or the catalog hasn't resolved it (yet, or
-            # ever, e.g. this strategy never requested history at all).
+            # whenever there's nothing to check: no wallet traded this
+            # session, or the catalog hasn't resolved it (yet, or ever,
+            # e.g. this strategy never requested history at all). Applies
+            # equally to every wallet that filled -- the same losing
+            # outcome hits all of them, so each wallet's own guard is fed
+            # independently (a wallet with the feature off is a no-op on
+            # its own guard, see LiveLossGuard._active()).
             if (
                 next_state_task is not None
-                and live_loss_guard is not None
-                and session_state.entry is not None
+                and session_state.any_entry is not None
                 and _fast_loss_detected(
                     outcome_catalog=outcome_catalog,
                     just_ended_start_ts=just_ended_start_ts,
-                    entry_outcome=session_state.entry.outcome,
+                    entry_outcome=session_state.any_entry.outcome,
                 )
             ):
-                live_loss_guard.record_fast_loss(session_state.market_slug)
+                for profile_id in session_state.entries:
+                    profile_runtimes[profile_id].live_loss_guard.record_fast_loss(
+                        session_state.market_slug
+                    )
 
         except asyncio.CancelledError:
             await _discard(next_state_task)

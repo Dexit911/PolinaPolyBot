@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -26,6 +27,11 @@ from bot.heartbeat import HeartbeatStatus, run_heartbeat_once, strategy_live_fee
 from bot.logging_setup import log_trade_event
 from bot.session.execute_signal import execute_trade_signal
 from bot.session.formatting import format_heartbeat_result
+from bot.session.resting_orders import (
+    cleanup_unfilled_orders,
+    gather_open_handles,
+    handle_resting_order_events,
+)
 from configs.market_config import get_market_config
 from configs.schedule_config import DEFAULT_SCHEDULE_CONFIG
 from configs.timeframe_config import get_timeframe_config
@@ -35,17 +41,19 @@ from market.listeners import ListenerConfig, start_market_listeners
 from market.live_feeds import LiveFeed
 from market.state import LiveMarketState
 from strategies.base import BaseStrategy
-from trading.execution import TradeExecutor
-from trading.funds import BalanceService, TradingSlotArbiter
 from trading.outcome_catalog import OutcomeCatalog
 from trading.outcome_catalog.ui_snapshot import (
     DEFAULT_OUTCOME_SNAPSHOT_PATH,
     save_outcome_catalog_snapshot,
 )
+from trading.orders.bracket import BracketManager
+from trading.orders.tracker import RestingOrderTracker
+from trading.profiles import ProfileRuntime
 from trading.schedule import ScheduleConfig
 from trading.session_rules import check_session_rules
 from trading.session_state import SessionState
 from trading.settings import TradingSettings
+from trading.trade_history import TradeHistory
 
 if TYPE_CHECKING:
     from market.price_service import PriceService
@@ -58,12 +66,12 @@ async def run_market_session(
     evaluate_every_seconds: float,
     listener_config: ListenerConfig,
     price_service: "PriceService",
-    executor: TradeExecutor,
     live_state: LiveMarketState,
     outcome_catalog: OutcomeCatalog,
-    arbiter: TradingSlotArbiter,
-    balance_service: BalanceService,
+    profile_runtimes: Mapping[str, ProfileRuntime],
     bot_id: str,
+    trade_history: TradeHistory,
+    strategy_key: str | None = None,
     trading_settings: TradingSettings | None = None,
     schedule: ScheduleConfig | None = None,
     snapshot_path: Path | None = None,
@@ -87,9 +95,17 @@ async def run_market_session(
     the shared snapshot file) -- a multi-bot caller (bot/runner.py, from
     its own BotInstance) passes its own per-bot values instead.
 
+    trade_history/strategy_key are needed here (not just by bot/
+    settlement.py::settle_session, called after this returns) because a
+    resting-order bracket fill (trading/orders/bracket.py) has to be
+    settled the moment it's discovered, mid-session -- see settle_
+    bracket_fill() and bot/session/resting_orders.py.
+
     Returns the session's final SessionState so the caller can see what (if
-    anything) got traded -- e.g. bot/settlement.py uses session_state.entry
-    to resolve win/loss for the risk circuit breaker (trading/risk_rules.py).
+    anything) got traded -- e.g. bot/settlement.py uses session_state.
+    any_entry to resolve win/loss for the risk circuit breaker (trading/
+    risk_rules.py), and iterates session_state.entries for each wallet's
+    own fill.
     """
     if evaluate_every_seconds <= 0:
         raise ValueError("evaluate_every_seconds must be greater than 0")
@@ -167,6 +183,13 @@ async def run_market_session(
         listener_config,
     )
 
+    # Resting (GTC) order lifecycle -- see trading/orders/ and bot/
+    # session/resting_orders.py. A no-op every tick for any strategy that
+    # never places a GTC order (gather_open_handles() returns empty, so
+    # tracker.poll() is never even called).
+    resting_order_tracker = RestingOrderTracker()
+    bracket_manager = BracketManager()
+
     try:
         missing_data_reported = False
         last_session_block_reason: str | None = None
@@ -184,6 +207,31 @@ async def run_market_session(
             now_ts = int(time.time())
             if live_state.is_finished(now_ts):
                 break
+
+            # Poll any resting orders every tick, regardless of whether
+            # session_check below allows a *new* signal this tick -- a
+            # trade already fired this session (blocking further
+            # evaluation) is exactly the case where a resting entry or
+            # bracket leg is most likely to be sitting open right now.
+            open_handles = gather_open_handles(session_state)
+            if open_handles:
+                fill_events = await resting_order_tracker.poll(
+                    handles=open_handles,
+                    executors={pid: rt.executor for pid, rt in profile_runtimes.items()},
+                )
+                if fill_events:
+                    await handle_resting_order_events(
+                        events=fill_events,
+                        session_state=session_state,
+                        profile_runtimes=profile_runtimes,
+                        strategy=strategy,
+                        bracket_manager=bracket_manager,
+                        trade_history=trade_history,
+                        bot_id=bot_id,
+                        strategy_key=strategy_key,
+                        market_key=market_key,
+                        now_ms=int(time.time() * 1000),
+                    )
 
             # Session rules are the hard gate before heartbeat.
             # If this is blocked, the strategy is not evaluated.
@@ -256,17 +304,28 @@ async def run_market_session(
 
             await execute_trade_signal(
                 result=heartbeat_result,
-                executor=executor,
                 session_state=session_state,
                 live_state=live_state,
-                arbiter=arbiter,
-                balance_service=balance_service,
+                profile_runtimes=profile_runtimes,
                 bot_id=bot_id,
                 strategy=strategy,
             )
 
             await asyncio.sleep(evaluate_every_seconds)
+
+        # Window ended -- cancel whatever's still resting rather than let
+        # it ride into the next session. See cleanup_unfilled_orders()'s
+        # own docstring for what happens to an entry that filled but
+        # whose bracket never did (falls back to hold-to-resolution, not
+        # a forced flatten).
+        await cleanup_unfilled_orders(
+            session_state=session_state,
+            profile_runtimes=profile_runtimes,
+            strategy=strategy,
+            bracket_manager=bracket_manager,
+        )
     finally:
         await listeners.stop()
+        await resting_order_tracker.close()
 
     return session_state

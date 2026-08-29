@@ -13,7 +13,7 @@ the token/chat_id.
 from notifications.config import TelegramSettings
 
 DEFAULT_TELEGRAM_SETTINGS = TelegramSettings(
-    enabled=True,
+    enabled=False,
     bot_token="8883835646:AAFhmB5C5EQWaAjFKp5i37nuycswFDN119w",
     chat_id="-5434621699",
 )

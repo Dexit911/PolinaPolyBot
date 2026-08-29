@@ -1,11 +1,14 @@
-"""LiveLossGuard: the process-wide "stop risking real money" breaker.
+"""LiveLossGuard: one wallet's own "stop risking real money" breaker.
 
-Every bot in a process shares one TradeExecutor (see trading/execution.py),
-so a losing streak while trading real money isn't a per-bot concern the way
-BotInstance.max_consecutive_losses is -- it's a property of the shared
-wallet. One guard, constructed once by bot/supervisor.py alongside
-BalanceService/TradingSlotArbiter/PortfolioBank, is threaded into every
-bot's bot/runner.py::run_bot_loop() call.
+Every bot fans its trades out across every enabled wallet (see trading/
+profiles.py), each with its own TradeExecutor (see trading/execution.py),
+so a losing streak while trading real money isn't a per-bot concern the
+way BotInstance.max_consecutive_losses is -- it's a property of that one
+wallet, independent of every other wallet's own streak. One guard per
+enabled wallet, constructed once by bot/supervisor.py alongside that
+wallet's own BalanceService/PortfolioBank (see trading/profiles.py::
+ProfileRuntime), is threaded into every bot's bot/runner.py::
+run_bot_loop() call.
 
 Two ways a session's result reaches this class, both keyed by session_id
 (bot/settlement.py and trading/pending_resolution.py both pass

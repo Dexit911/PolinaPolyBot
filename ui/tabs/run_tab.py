@@ -18,6 +18,8 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from auth.credentials import load_credentials
+from trading.profiles import enabled_profiles
+from ui import profiles_store
 from ui.bot_process import BotProcess
 from ui.i18n import t
 from ui.log_hub import LogHub
@@ -177,17 +179,37 @@ class RunTab(ttk.Frame):
             return
 
         if self._live_var.get():
-            try:
-                load_credentials(".env")
-            except (FileNotFoundError, ValueError) as exc:
+            wallets = enabled_profiles(profiles_store.load_profiles())
+            missing: list[str] = []
+            for wallet in wallets:
+                try:
+                    load_credentials(wallet.profile_id, ".env")
+                except (FileNotFoundError, ValueError):
+                    missing.append(wallet.display_name or wallet.profile_id)
+
+            # Block only when NO enabled wallet can trade live -- one
+            # wallet missing creds among several is not fatal, main.py
+            # just skips that wallet and keeps running the rest (see
+            # main.py::build_executor's per-wallet isolation).
+            if not wallets or len(missing) == len(wallets):
                 messagebox.showerror(
                     t("Missing credentials"),
                     t(
-                        "Can't start live trading: {exc}\n\nSet up credentials in the Credentials tab first.",
-                        exc=exc,
+                        "Can't start live trading: no enabled wallet has valid credentials. "
+                        "Set them up in the Wallets tab first.",
                     ),
                 )
                 return
+            if missing:
+                if not messagebox.askyesno(
+                    t("Some wallets missing credentials"),
+                    t(
+                        "These enabled wallets have no valid credentials and will be skipped: "
+                        "{names}. Continue with the rest?",
+                        names=", ".join(missing),
+                    ),
+                ):
+                    return
 
             if not messagebox.askyesno(
                 t("Confirm live trading"),

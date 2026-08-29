@@ -18,10 +18,14 @@ into it. trading/funds::LiveLossGuard is the same idea again: a real-
 money loss that was still pending at settle_session() time must still
 count toward it once Gamma actually confirms it here, or a slow Gamma
 settlement would let real-money losses through uncounted indefinitely.
-strategy/market_key/bank/live_loss_guard are all optional so a caller
+strategy/market_key/banks/live_loss_guards are all optional so a caller
 that doesn't have a live bot context yet can still fix up the ledger
 alone; pass all of them, as bot/runner.py does, to keep the strategy's
-own state, the shared bank, and the live-loss streak all caught up too.
+own state and every wallet's own bank/live-loss streak all caught up
+too. banks/live_loss_guards are keyed by profile_id (see trading/
+profiles.py) -- each pending record already carries its own profile_id
+(see trading/trade_history.py::SessionRecord), so a resolved record only
+ever credits the one wallet it actually belongs to.
 
 With multiple bots sharing one ledger (see trading/instances.py), a
 pending record only gets retried by the bot it actually belongs to:
@@ -40,11 +44,13 @@ initialize_market_state) -- never touched here.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 
 from bot.logging_setup import log_trade_event
 from configs.market_config import get_market_config
 from strategies.base import BaseStrategy
+from strategies.types import Outcome
 from trading.funds import LiveLossGuard, PortfolioBank
 from trading.outcome_resolution import resolve_session_outcome
 from trading.trade_history import (
@@ -89,8 +95,8 @@ async def retry_pending_resolutions(
     bot_id: str | None = None,
     strategy: BaseStrategy | None = None,
     market_key: str | None = None,
-    bank: PortfolioBank | None = None,
-    live_loss_guard: LiveLossGuard | None = None,
+    banks: Mapping[str, PortfolioBank] | None = None,
+    live_loss_guards: Mapping[str, LiveLossGuard] | None = None,
     path: Path = DEFAULT_TRADE_HISTORY_PATH,
 ) -> None:
     """Re-check Gamma for every still-pending session belonging to this
@@ -101,13 +107,24 @@ async def retry_pending_resolutions(
     shared default" shape trading/trade_history.py's own TradeHistory.add()
     already has, so a caller working with an in-memory-only TradeHistory
     (e.g. a test) never silently rewrites the real ledger file.
+
+    A signal that fanned out to N wallets (see bot/session/
+    execute_signal.py) can leave N pending records sharing one
+    market_slug -- resolved_by_slug caches this call's own Gamma lookups
+    so N wallet-records cost one Gamma request, not N, while each record
+    still gets its own update_resolved_outcome()/bank/live_loss_guard
+    handling below.
     """
+    resolved_by_slug: dict[str, Outcome | None] = {}
+
     for record in pending_records(trade_history):
         if not _belongs_to_this_bot(record, bot_id=bot_id, market_key=market_key):
             continue
 
         market_slug = record.market_slug
-        resolved = await resolve_session_outcome(market_slug=market_slug)
+        if market_slug not in resolved_by_slug:
+            resolved_by_slug[market_slug] = await resolve_session_outcome(market_slug=market_slug)
+        resolved = resolved_by_slug[market_slug]
         if resolved is None:
             # Wording is deliberate: this is the stats ledger/real-money
             # confirmation path (trading/trade_history.py, the Stats
@@ -151,8 +168,14 @@ async def retry_pending_resolutions(
             profit_usd = compute_pnl_usd(
                 entry_price=record.entry_price, amount_usd=record.amount_usd, won=won
             )
+        bank = banks.get(record.profile_id) if banks and record.profile_id else None
         if bank is not None and profit_usd is not None:
             bank.record_realized_pnl(profit_usd)
+        live_loss_guard = (
+            live_loss_guards.get(record.profile_id)
+            if live_loss_guards and record.profile_id
+            else None
+        )
         if live_loss_guard is not None:
             live_loss_guard.record_session(market_slug, won=won)
         note = strategy.on_session_resolved(

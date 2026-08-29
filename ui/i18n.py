@@ -45,6 +45,11 @@ RU: dict[str, str] = {
     "Bet percent (0-1)": "Процент ставки (0-1)",
     "Max doublings": "Макс. удвоений",
     "Doubling multiplier": "Множитель удвоения",
+    "Entry threshold": "Порог входа",
+    "Take profit offset": "Смещение тейк-профита",
+    "Stop loss offset": "Смещение стоп-лосса",
+    "Peek window start (MM:SS, elapsed)": "Начало окна наблюдения (ММ:СС, прошедшее)",
+    "Peek window end (MM:SS, elapsed)": "Конец окна наблюдения (ММ:СС, прошедшее)",
 
     # --- risk tab ---
     "Min wallet balance (USD, blank = off)": "Мин. баланс кошелька (USD, пусто = выкл)",
@@ -263,6 +268,10 @@ RU: dict[str, str] = {
     "Entry price": "Цена входа",
     "Amount (USD)": "Сумма (USD)",
     "Result": "Результат",
+    "Closed via": "Закрыто через",
+    "Resolution": "Разрешение рынка",
+    "Take profit": "Тейк-профит",
+    "Stop loss": "Стоп-лосс",
     "P&L (USD)": "P&L (USD)",
     "WIN": "ПОБЕДА",
     "LOSS": "ПОРАЖЕНИЕ",
