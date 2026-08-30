@@ -48,6 +48,13 @@ def strategy_live_feeds(strategy: object) -> frozenset[LiveFeed]:
     return frozenset(feeds)
 
 
+def strategy_peer_market_keys(strategy: object) -> frozenset[str]:
+    """Ask a strategy which other markets' live prices it needs, alongside
+    its own -- see BaseStrategy.peer_market_keys / LiveFeed.PEER_MARKET_BOOK.
+    """
+    return frozenset(getattr(strategy, "peer_market_keys", frozenset()))
+
+
 def strategy_requires_boundary_prep(strategy: object) -> bool:
     """Whether any tool this strategy declared (see strategy_live_feeds())
     needs a real anchor price at a window's own exact start -- see
@@ -64,7 +71,8 @@ def strategy_requires_boundary_prep(strategy: object) -> bool:
 async def run_heartbeat_once(*, live_state: LiveMarketState, strategy: BaseStrategy) -> HeartbeatResult:
     """Run one strategy evaluation pulse using the latest live state."""
     required_feeds = strategy_live_feeds(strategy)
-    missing = live_state.missing_live_feeds(required_feeds)
+    peer_market_keys = strategy_peer_market_keys(strategy)
+    missing = live_state.missing_live_feeds(required_feeds, peer_market_keys)
 
     if missing:
         labels = ", ".join(feed.value for feed in missing)
@@ -75,7 +83,7 @@ async def run_heartbeat_once(*, live_state: LiveMarketState, strategy: BaseStrat
 
     # Snapshot is frozen on purpose: the strategy sees one consistent market
     # view, even while listeners keep updating live_state in the background.
-    snapshot = live_state.create_snapshot(required_feeds)
+    snapshot = live_state.create_snapshot(required_feeds, peer_market_keys)
     strategy_result = strategy.evaluate(snapshot)
 
     if not strategy_result.should_trade:

@@ -13,6 +13,17 @@ class BaseStrategy(ABC):
     required_live_feeds: frozenset[LiveFeed]
 
     @property
+    def peer_market_keys(self) -> frozenset[str]:
+        """Other configured market_keys this strategy needs live Up/Down
+        prices for, alongside its own market -- only meaningful when
+        LiveFeed.PEER_MARKET_BOOK is in required_live_feeds. Empty by
+        default (every strategy before Chess only ever watches its own
+        market). Override as a property (or plain attribute) returning the
+        market_key(s) to subscribe to -- see strategies/chess.py.
+        """
+        return frozenset()
+
+    @property
     def required_history_depth(self) -> int:
         """How many resolved past outcomes (market.market_history) this
         strategy needs. 0 by default -- most strategies never read history

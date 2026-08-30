@@ -46,6 +46,7 @@ from bot.logging_setup import CURRENT_BOT_ID, log_trade_event
 from bot.runner import run_bot_loop
 from configs.market_config import MARKET_CONFIGS, get_market_config
 from market.listeners import ListenerConfig
+from market.market_book_hub import MarketBookHub
 from market.price_service import PriceService
 from market.rtds_hub import RTDSHub
 from strategies.candle_streak_state import state_path_for_bot
@@ -119,6 +120,11 @@ async def run_all_bots(
     profile_runtimes = _build_profile_runtimes(profiles, executors)
     hub = RTDSHub(listener_config=listener_config)
     price_service = PriceService(hub, listener_config=listener_config)
+    # No prewarming (unlike hub above) -- book polling is only relevant to
+    # whichever specific peer market_keys a strategy like Chess actually
+    # declares (see market/market_book_hub.py's own module docstring), so
+    # every subscription is lazy/ref-counted, opened by _run_one_bot below.
+    market_book_hub = MarketBookHub(listener_config=listener_config)
     await _prewarm_all_markets(hub)
 
     tasks = [
@@ -130,6 +136,7 @@ async def run_all_bots(
                 profile_runtimes=profile_runtimes,
                 listener_config=listener_config,
                 price_service=price_service,
+                market_book_hub=market_book_hub,
                 evaluate_every_seconds=evaluate_every_seconds,
                 retry_seconds=retry_seconds,
             ),
@@ -147,6 +154,7 @@ async def run_all_bots(
         raise
     finally:
         await hub.stop()
+        await market_book_hub.stop()
 
 
 async def _prewarm_all_markets(hub: RTDSHub) -> None:
@@ -179,6 +187,7 @@ async def _run_one_bot(
     profile_runtimes: dict[str, ProfileRuntime],
     listener_config: ListenerConfig,
     price_service: PriceService,
+    market_book_hub: MarketBookHub,
     evaluate_every_seconds: float,
     retry_seconds: float,
 ) -> None:
@@ -224,6 +233,7 @@ async def _run_one_bot(
             evaluate_every_seconds=evaluate_every_seconds,
             listener_config=listener_config,
             price_service=price_service,
+            market_book_hub=market_book_hub,
             trade_history=trade_history,
             outcome_catalog=outcome_catalog,
             profile_runtimes=profile_runtimes,

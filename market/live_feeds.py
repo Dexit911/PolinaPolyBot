@@ -27,6 +27,19 @@ class LiveFeed(StrEnum):
     # bot/runner.py's own next-window prep task, which exists for anchor-
     # price boundary capture and isn't threaded into a running session).
     NEXT_MARKET_BOOK = "next_market_book"
+    # Live Up/Down best-ask prices for one or more *other* configured
+    # markets, in their own currently-running window -- not this session's
+    # own market, and not the next window of it (that's NEXT_MARKET_BOOK
+    # above). What strategies/chess.py watches (a "king" market's price is
+    # the trigger; the strategy's own market is a "pawn" it trades). Which
+    # market_key(s) to watch isn't part of this enum -- a strategy declares
+    # that separately via BaseStrategy.peer_market_keys (see strategies/
+    # base.py), since a plain LiveFeed member carries no parameters.
+    # market/market_book_hub.py::MarketBookHub is the shared, ref-counted
+    # connection every subscriber (any bot watching the same peer market_key)
+    # shares, the same recipe market/rtds_hub.py::RTDSHub already uses for
+    # shared price data.
+    PEER_MARKET_BOOK = "peer_market_book"
 
 
 DEFAULT_LIVE_FEEDS = frozenset(

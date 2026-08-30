@@ -24,11 +24,12 @@ from decimal import Decimal
 from tkinter import messagebox, ttk
 
 from configs.candle_streak_config import DEFAULT_CANDLE_STREAK_SETTINGS
+from configs.chess_config import DEFAULT_CHESS_SETTINGS
 from configs.market_config import MARKET_CONFIGS
 from configs.nastradamus_config import DEFAULT_NASTRADAMUS_SETTINGS
 from configs.polina_config import DEFAULT_POLINA_SETTINGS
 from strategies.registry import STRATEGY_FACTORIES
-from trading.instances import BotInstance, validate_instances
+from trading.instances import BotInstance, chess_instances, validate_instances
 from trading.trade_history import DEFAULT_TRADE_HISTORY_PATH, load_trade_history
 from ui import instances_store
 from ui.i18n import t
@@ -39,59 +40,131 @@ _SETTINGS_BY_STRATEGY_KEY = {
     "polina": DEFAULT_POLINA_SETTINGS,
     "candle_streak": DEFAULT_CANDLE_STREAK_SETTINGS,
     "nastradamus": DEFAULT_NASTRADAMUS_SETTINGS,
+    "chess": DEFAULT_CHESS_SETTINGS,
 }
 
 
 class _AddBotDialog(tk.Toplevel):
-    """Modal Add dialog: bot_id, market, strategy. Settings for a newly
+    """Modal Add dialog: bot_id, strategy, market. Settings for a newly
     added bot always start from that strategy's own DEFAULT_* template
     (see configs/*_config.py) -- editable afterward from the bot's own
     Strategy sub-tab, same as any other bot. The no-trade schedule isn't
     set here -- it's global (configs/schedule_config.py, GLOBAL tab),
     shared by every bot including this new one.
+
+    Chess is authored king-first, not per-pawn: pick a king market (watched,
+    never traded) plus one or more pawn markets (traded), and this creates
+    one BotInstance per pawn behind the scenes -- see trading/instances.py::
+    chess_instances() for why runtime still needs N independent bots (each
+    pawn keeps its own session/window/settlement) even though you configure
+    it here as one king + a pawn list. Every other strategy still picks a
+    single Market like before.
     """
 
-    def __init__(self, parent: tk.Widget, *, existing_bot_ids: set[str]) -> None:
+    def __init__(
+        self,
+        parent: tk.Widget,
+        *,
+        existing_bot_ids: set[str],
+        existing_market_keys: set[str],
+    ) -> None:
         super().__init__(parent)
         self.title(t("Add bot"))
-        self.result: BotInstance | None = None
+        self.results: list[BotInstance] = []
         self.transient(parent)
         self.grab_set()
         self.resizable(False, False)
         self.protocol("WM_DELETE_WINDOW", self.destroy)
         self._existing_bot_ids = existing_bot_ids
+        self._existing_market_keys = existing_market_keys
         self._build()
 
     def _build(self) -> None:
         pad = {"padx": 6, "pady": 4}
 
-        ttk.Label(self, text=t("Bot id")).grid(row=0, column=0, sticky="w", **pad)
+        self._bot_id_label = ttk.Label(self, text=t("Bot id"))
+        self._bot_id_label.grid(row=0, column=0, sticky="w", **pad)
         self._bot_id_entry = ttk.Entry(self, width=24)
         self._bot_id_entry.grid(row=0, column=1, sticky="w", **pad)
 
-        ttk.Label(self, text=t("Market")).grid(row=1, column=0, sticky="w", **pad)
-        self._market = ttk.Combobox(
-            self, values=sorted(MARKET_CONFIGS), width=16, state="readonly"
-        )
-        self._market.set(sorted(MARKET_CONFIGS)[0])
-        self._market.grid(row=1, column=1, sticky="w", **pad)
-
-        ttk.Label(self, text=t("Strategy")).grid(row=2, column=0, sticky="w", **pad)
+        ttk.Label(self, text=t("Strategy")).grid(row=1, column=0, sticky="w", **pad)
         self._strategy = ttk.Combobox(
             self, values=sorted(STRATEGY_FACTORIES), width=16, state="readonly"
         )
         self._strategy.set(sorted(STRATEGY_FACTORIES)[0])
-        self._strategy.grid(row=2, column=1, sticky="w", **pad)
+        self._strategy.bind("<<ComboboxSelected>>", lambda _e: self._on_strategy_changed())
+        self._strategy.grid(row=1, column=1, sticky="w", **pad)
 
-        self._error = ttk.Label(self, foreground="#c0392b", text="")
-        self._error.grid(row=3, column=0, columnspan=2, sticky="w", **pad)
+        # Single-market widgets (every strategy except chess).
+        self._market_label = ttk.Label(self, text=t("Market"))
+        self._market = ttk.Combobox(
+            self, values=sorted(MARKET_CONFIGS), width=16, state="readonly"
+        )
+        self._market.set(sorted(MARKET_CONFIGS)[0])
 
-        button_row = ttk.Frame(self)
-        button_row.grid(row=4, column=0, columnspan=2, sticky="e", **pad)
-        ttk.Button(button_row, text=t("Cancel"), command=self.destroy).pack(side="right", padx=4)
-        ttk.Button(button_row, text=t("Add"), command=self._on_add).pack(side="right", padx=4)
+        # King + pawns widgets (chess only).
+        self._king_label = ttk.Label(self, text=t("King market (watched, never traded)"))
+        self._king_market = ttk.Combobox(
+            self, values=sorted(MARKET_CONFIGS), width=16, state="readonly"
+        )
+        self._king_market.set(sorted(MARKET_CONFIGS)[0])
+        self._pawns_label = ttk.Label(self, text=t("Pawns (traded -- ctrl/shift-click to pick several)"))
+        self._pawns_listbox = tk.Listbox(
+            self, selectmode="extended", height=6, exportselection=False
+        )
+        for key in sorted(MARKET_CONFIGS):
+            self._pawns_listbox.insert("end", key)
+
+        self._error = ttk.Label(self, foreground="#c0392b", text="", wraplength=340)
+        self._button_row = ttk.Frame(self)
+        ttk.Button(self._button_row, text=t("Cancel"), command=self.destroy).pack(
+            side="right", padx=4
+        )
+        ttk.Button(self._button_row, text=t("Add"), command=self._on_add).pack(
+            side="right", padx=4
+        )
+
+        self._on_strategy_changed()
+
+    def _on_strategy_changed(self) -> None:
+        """Chess swaps the single Market picker for a king picker + a
+        multi-select pawn list; every other strategy keeps the plain single
+        Market picker. Re-grids the error/button rows underneath whichever
+        set is showing, since they occupy a different number of rows.
+        """
+        pad = {"padx": 6, "pady": 4}
+        is_chess = self._strategy.get() == "chess"
+
+        self._market_label.grid_remove()
+        self._market.grid_remove()
+        self._king_label.grid_remove()
+        self._king_market.grid_remove()
+        self._pawns_label.grid_remove()
+        self._pawns_listbox.grid_remove()
+
+        if is_chess:
+            self._bot_id_label.configure(text=t("Bot id prefix (default: chess)"))
+            self._king_label.grid(row=2, column=0, sticky="w", **pad)
+            self._king_market.grid(row=2, column=1, sticky="w", **pad)
+            self._pawns_label.grid(row=3, column=0, columnspan=2, sticky="w", padx=6, pady=(4, 0))
+            self._pawns_listbox.grid(row=4, column=0, columnspan=2, sticky="w", padx=6, pady=(0, 4))
+            next_row = 5
+        else:
+            self._bot_id_label.configure(text=t("Bot id"))
+            self._market_label.grid(row=2, column=0, sticky="w", **pad)
+            self._market.grid(row=2, column=1, sticky="w", **pad)
+            next_row = 3
+
+        self._error.grid(row=next_row, column=0, columnspan=2, sticky="w", **pad)
+        self._button_row.grid(row=next_row + 1, column=0, columnspan=2, sticky="e", **pad)
 
     def _on_add(self) -> None:
+        if self._strategy.get() == "chess":
+            self._on_add_chess()
+        else:
+            self._on_add_single()
+
+    def _on_add_single(self) -> None:
         bot_id = self._bot_id_entry.get().strip()
         if not bot_id:
             self._error.configure(text=t("Bot id is required."))
@@ -100,13 +173,14 @@ class _AddBotDialog(tk.Toplevel):
             self._error.configure(text=t("Bot id {bot_id!r} is already in use.", bot_id=bot_id))
             return
 
+        strategy_key = self._strategy.get()
         instance = BotInstance(
             bot_id=bot_id,
             enabled=True,
             market_key=self._market.get(),
-            strategy_key=self._strategy.get(),
+            strategy_key=strategy_key,
             max_consecutive_losses=None,
-            strategy_settings=_SETTINGS_BY_STRATEGY_KEY[self._strategy.get()],
+            strategy_settings=_SETTINGS_BY_STRATEGY_KEY[strategy_key],
         )
         try:
             validate_instances([instance])
@@ -114,7 +188,54 @@ class _AddBotDialog(tk.Toplevel):
             self._error.configure(text=str(exc))
             return
 
-        self.result = instance
+        self.results = [instance]
+        self.destroy()
+
+    def _on_add_chess(self) -> None:
+        king_market_key = self._king_market.get()
+        pawns = [self._pawns_listbox.get(i) for i in self._pawns_listbox.curselection()]
+
+        if not pawns:
+            self._error.configure(text=t("Pick at least one pawn market."))
+            return
+        if king_market_key in pawns:
+            self._error.configure(text=t("The king market can't also be one of its own pawns."))
+            return
+
+        prefix = self._bot_id_entry.get().strip() or "chess"
+        instances = chess_instances(
+            king_market_key=king_market_key,
+            pawns=pawns,
+            settings=DEFAULT_CHESS_SETTINGS,
+            bot_id_prefix=prefix,
+        )
+
+        duplicate_bot_ids = {i.bot_id for i in instances} & self._existing_bot_ids
+        if duplicate_bot_ids:
+            self._error.configure(
+                text=t(
+                    "Bot id(s) already in use: {ids}",
+                    ids=", ".join(sorted(duplicate_bot_ids)),
+                )
+            )
+            return
+        duplicate_markets = set(pawns) & self._existing_market_keys
+        if duplicate_markets:
+            self._error.configure(
+                text=t(
+                    "Market(s) already traded by another bot: {markets}",
+                    markets=", ".join(sorted(duplicate_markets)),
+                )
+            )
+            return
+
+        try:
+            validate_instances(instances)
+        except (ValueError, TypeError) as exc:
+            self._error.configure(text=str(exc))
+            return
+
+        self.results = list(instances)
         self.destroy()
 
 
@@ -227,13 +348,18 @@ class Roster(ttk.Frame):
         self.reload()
 
     def _on_add(self) -> None:
-        dialog = _AddBotDialog(self, existing_bot_ids={i.bot_id for i in self._instances})
+        dialog = _AddBotDialog(
+            self,
+            existing_bot_ids={i.bot_id for i in self._instances},
+            existing_market_keys={i.market_key for i in self._instances},
+        )
         self.wait_window(dialog)
-        if dialog.result is None:
+        if not dialog.results:
             return
-        instances_store.upsert_instance(dialog.result)
+        for instance in dialog.results:
+            instances_store.upsert_instance(instance)
         self.reload()
-        self._tree.selection_set(dialog.result.bot_id)
+        self._tree.selection_set(dialog.results[0].bot_id)
 
     def _on_remove(self) -> None:
         bot_id = self.selected_bot_id()

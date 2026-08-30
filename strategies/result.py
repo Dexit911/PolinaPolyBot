@@ -7,16 +7,30 @@ from strategies.types import *
 @dataclass(frozen=True, slots=True)
 class BracketSpec:
     """A pair of resting exit orders a strategy wants placed once its own
-    entry order fills -- take-profit and stop-loss, bracketing the entry
-    price. trading/orders/bracket.py::BracketManager places both the
-    moment the entry fills and cancels whichever leg doesn't fill first
-    (OCO). Both legs are plain OrderIntents (side=SELL, time_in_force=GTC)
-    with their own limit_price -- this type just pairs them; it carries no
-    behavior of its own.
+    entry order fills -- take-profit and/or stop-loss, bracketing the entry
+    price. trading/orders/bracket.py::BracketManager places whichever
+    leg(s) are not None the moment the entry fills; if both are given, it
+    cancels whichever leg doesn't fill first (OCO) -- a single-leg spec has
+    nothing to cancel, it just rides until that one leg fills or the window
+    ends. Both legs (when present) are plain OrderIntents (side=SELL,
+    time_in_force=GTC) with their own limit_price -- this type just pairs
+    them; it carries no behavior of its own.
+
+    At least one of take_profit/stop_loss must be given -- a strategy that
+    wants neither should pass bracket=None on its OrderIntent instead of an
+    empty BracketSpec (see strategies/chess.py for a strategy where either
+    leg is independently optional).
     """
 
-    take_profit: OrderIntent
-    stop_loss: OrderIntent
+    take_profit: OrderIntent | None
+    stop_loss: OrderIntent | None
+
+    def __post_init__(self) -> None:
+        if self.take_profit is None and self.stop_loss is None:
+            raise ValueError(
+                "BracketSpec needs at least one of take_profit/stop_loss -- use "
+                "OrderIntent.bracket=None instead of an empty BracketSpec"
+            )
 
 @dataclass(frozen=True, slots=True)
 class OrderIntent:

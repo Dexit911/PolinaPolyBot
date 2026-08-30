@@ -13,6 +13,7 @@ from datetime import time
 from decimal import Decimal
 
 from strategies.candle_streak import CandleStreakSettings
+from strategies.chess import ChessSettings
 from strategies.nastradamus import NastradamusSettings
 from strategies.polina import PolinaSettings
 from strategies.types import BetSizingMode
@@ -21,7 +22,7 @@ from trading.instances import BotInstance, validate_instances
 BOT_INSTANCES: tuple[BotInstance, ...] = (
     BotInstance(
         bot_id="btc-5m",
-        enabled=True,
+        enabled=False,
         market_key="btc-5m",
         strategy_key="polina",
         max_consecutive_losses=None,
@@ -36,83 +37,39 @@ BOT_INSTANCES: tuple[BotInstance, ...] = (
         ),
     ),
     BotInstance(
-        bot_id="btc-15m",
-        enabled=False,
-        market_key="btc-15m",
-        strategy_key="polina",
+        bot_id="sol-5m",
+        enabled=True,
+        market_key="sol-5m",
+        strategy_key="chess",
         max_consecutive_losses=None,
-        strategy_settings=PolinaSettings(
-            threshold_up=Decimal("31"),
-            threshold_down=Decimal("31"),
-            min_stake_value=Decimal("0.93"),
-            max_stake_value=Decimal("0.98"),
-            trade_amount_usd=Decimal("10"),
-            buy_slippage=Decimal("0.02"),
-            price_difference_slippage=Decimal("2"),
+        strategy_settings=ChessSettings(
+            king_market_key="btc-5m",
+            window_start="00:00",
+            window_end="03:00",
+            x=Decimal("0.80"),
+            diff=Decimal("0.1"),
+            take_profit_offset=Decimal("0.19"),
+            stop_loss_offset=Decimal("0.4"),
+            amount_usd=Decimal("5"),
+            max_entries_per_session=1,
         ),
     ),
     BotInstance(
         bot_id="eth-5m",
-        enabled=False,
+        enabled=True,
         market_key="eth-5m",
-        strategy_key="polina",
+        strategy_key="chess",
         max_consecutive_losses=None,
-        strategy_settings=PolinaSettings(
-            threshold_up=Decimal("2.2"),
-            threshold_down=Decimal("2.2"),
-            min_stake_value=Decimal("0.93"),
-            max_stake_value=Decimal("0.98"),
-            trade_amount_usd=Decimal("5"),
-            buy_slippage=Decimal("0.02"),
-            price_difference_slippage=Decimal("2"),
-        ),
-    ),
-    BotInstance(
-        bot_id="sol-15m",
-        enabled=False,
-        market_key="sol-15m",
-        strategy_key="polina",
-        max_consecutive_losses=None,
-        strategy_settings=PolinaSettings(
-            threshold_up=Decimal("0.06"),
-            threshold_down=Decimal("0.06"),
-            min_stake_value=Decimal("0.93"),
-            max_stake_value=Decimal("0.98"),
-            trade_amount_usd=Decimal("5"),
-            buy_slippage=Decimal("0.02"),
-            price_difference_slippage=Decimal("2"),
-        ),
-    ),
-    BotInstance(
-        bot_id="sol-5m",
-        enabled=False,
-        market_key="sol-5m",
-        strategy_key="polina",
-        max_consecutive_losses=None,
-        strategy_settings=PolinaSettings(
-            threshold_up=Decimal("0.06"),
-            threshold_down=Decimal("0.06"),
-            min_stake_value=Decimal("0.93"),
-            max_stake_value=Decimal("0.98"),
-            trade_amount_usd=Decimal("5"),
-            buy_slippage=Decimal("0.02"),
-            price_difference_slippage=Decimal("2"),
-        ),
-    ),
-    BotInstance(
-        bot_id="eth-15m",
-        enabled=False,
-        market_key="eth-15m",
-        strategy_key="polina",
-        max_consecutive_losses=None,
-        strategy_settings=PolinaSettings(
-            threshold_up=Decimal("2.2"),
-            threshold_down=Decimal("2.2"),
-            min_stake_value=Decimal("0.93"),
-            max_stake_value=Decimal("0.98"),
-            trade_amount_usd=Decimal("5"),
-            buy_slippage=Decimal("0.02"),
-            price_difference_slippage=Decimal("2"),
+        strategy_settings=ChessSettings(
+            king_market_key="btc-5m",
+            window_start="00:00",
+            window_end="03:00",
+            x=Decimal("0.80"),
+            diff=Decimal("0.10"),
+            take_profit_offset=Decimal("0.19"),
+            stop_loss_offset=Decimal("0.40"),
+            amount_usd=Decimal("5"),
+            max_entries_per_session=1,
         ),
     ),
 )

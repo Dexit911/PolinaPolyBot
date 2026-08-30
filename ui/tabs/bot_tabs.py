@@ -25,11 +25,13 @@ from zoneinfo import ZoneInfo
 
 from bot.heartbeat import strategy_requires_boundary_prep
 from configs.candle_streak_config import DEFAULT_CANDLE_STREAK_SETTINGS
+from configs.chess_config import DEFAULT_CHESS_SETTINGS
 from configs.market_config import MARKET_CONFIGS, get_market_config
 from configs.nastradamus_config import DEFAULT_NASTRADAMUS_SETTINGS
 from configs.polina_config import DEFAULT_POLINA_SETTINGS
 from configs.timeframe_config import get_timeframe_config
 from strategies.candle_streak import CandleStreakSettings
+from strategies.chess import ChessSettings
 from strategies.nastradamus import NastradamusSettings
 from strategies.polina import PolinaSettings
 from strategies.registry import STRATEGY_CLASSES, STRATEGY_FACTORIES
@@ -54,6 +56,7 @@ _SETTINGS_BY_STRATEGY_KEY = {
     "polina": DEFAULT_POLINA_SETTINGS,
     "candle_streak": DEFAULT_CANDLE_STREAK_SETTINGS,
     "nastradamus": DEFAULT_NASTRADAMUS_SETTINGS,
+    "chess": DEFAULT_CHESS_SETTINGS,
 }
 
 _POLINA_FIELDS = (
@@ -82,6 +85,20 @@ _NASTRADAMUS_FIELDS = (
     ("stop_loss_offset", "Stop loss offset", False),
     ("amount_usd", "Trade amount (USD)", False),
 )
+# king_market_key/window_start/window_end are handled as their own
+# dedicated widgets below (a market picker and two MM:SS entries), same
+# reason nastradamus's window_start/window_end are kept out of this
+# generic (name, label, is_int) shape. take_profit_offset/stop_loss_offset
+# are *also* kept out -- unlike every other field here, either one can be
+# blank (None = that exit leg is never placed), so they need parse_
+# optional_decimal/decimal_to_entry_text instead of the generic parse_
+# decimal this shape always uses.
+_CHESS_FIELDS = (
+    ("x", "King trigger threshold x (0-1)", False),
+    ("diff", "Required pawn lag diff", False),
+    ("amount_usd", "Trade amount (USD)", False),
+    ("max_entries_per_session", "Max entries per session", True),
+)
 
 
 def _fields_for(strategy_key: str):
@@ -89,6 +106,8 @@ def _fields_for(strategy_key: str):
         return _POLINA_FIELDS
     if strategy_key == "nastradamus":
         return _NASTRADAMUS_FIELDS
+    if strategy_key == "chess":
+        return _CHESS_FIELDS
     return _CANDLE_STREAK_FIELDS
 
 
@@ -111,6 +130,16 @@ class BotSettingsTab(ttk.Frame):
         # strings, same reason as above -- kept out of _entries.
         self._nastradamus_window_start: ttk.Entry | None = None
         self._nastradamus_window_end: ttk.Entry | None = None
+        # Chess-only: king_market_key is a market picker (not a plain
+        # decimal/int field), window_start/window_end are the same MM:SS
+        # pair nastradamus already has, take_profit_offset/stop_loss_offset
+        # are each independently optional (blank = that leg is never
+        # placed) -- all kept out of _entries.
+        self._chess_king_market: ttk.Combobox | None = None
+        self._chess_window_start: ttk.Entry | None = None
+        self._chess_window_end: ttk.Entry | None = None
+        self._chess_take_profit_offset: ttk.Entry | None = None
+        self._chess_stop_loss_offset: ttk.Entry | None = None
         self._build()
 
     def set_bot_id(self, bot_id: str) -> None:
@@ -172,6 +201,11 @@ class BotSettingsTab(ttk.Frame):
         self._fixed_bet_amount = None
         self._nastradamus_window_start = None
         self._nastradamus_window_end = None
+        self._chess_king_market = None
+        self._chess_window_start = None
+        self._chess_window_end = None
+        self._chess_take_profit_offset = None
+        self._chess_stop_loss_offset = None
 
         strategy_key = self._strategy.get()
         fields = _fields_for(strategy_key)
@@ -205,6 +239,28 @@ class BotSettingsTab(ttk.Frame):
                 self._fields_frame, next_row + 1, t("Peek window end (MM:SS, elapsed)")
             )
 
+        if strategy_key == "chess":
+            next_row = len(fields)
+            ttk.Label(self._fields_frame, text=t("King market (watched, never traded)")).grid(
+                row=next_row, column=0, sticky="w", padx=6, pady=3
+            )
+            self._chess_king_market = ttk.Combobox(
+                self._fields_frame, values=sorted(MARKET_CONFIGS), width=21, state="readonly"
+            )
+            self._chess_king_market.grid(row=next_row, column=1, sticky="w", padx=6, pady=3)
+            self._chess_window_start = labeled_entry(
+                self._fields_frame, next_row + 1, t("Peek window start (MM:SS, elapsed)")
+            )
+            self._chess_window_end = labeled_entry(
+                self._fields_frame, next_row + 2, t("Peek window end (MM:SS, elapsed)")
+            )
+            self._chess_take_profit_offset = labeled_entry(
+                self._fields_frame, next_row + 3, t("Take profit offset (blank = none)")
+            )
+            self._chess_stop_loss_offset = labeled_entry(
+                self._fields_frame, next_row + 4, t("Stop loss offset (blank = none)")
+            )
+
     def _on_strategy_changed(self) -> None:
         """Changing the picker (without Save) swaps the fields frame to
         that strategy's own defaults -- Save is what actually commits a
@@ -221,6 +277,8 @@ class BotSettingsTab(ttk.Frame):
             self._set_candle_streak_sizing_widgets(settings)
         if isinstance(settings, NastradamusSettings):
             self._set_nastradamus_window_widgets(settings)
+        if isinstance(settings, ChessSettings):
+            self._set_chess_widgets(settings)
         self._refresh_timeframe_info()
 
     def _set_candle_streak_sizing_widgets(self, settings: CandleStreakSettings) -> None:
@@ -237,6 +295,22 @@ class BotSettingsTab(ttk.Frame):
         self._nastradamus_window_start.insert(0, settings.window_start)
         self._nastradamus_window_end.delete(0, "end")
         self._nastradamus_window_end.insert(0, settings.window_end)
+
+    def _set_chess_widgets(self, settings: ChessSettings) -> None:
+        assert self._chess_king_market is not None
+        assert self._chess_window_start is not None
+        assert self._chess_window_end is not None
+        assert self._chess_take_profit_offset is not None
+        assert self._chess_stop_loss_offset is not None
+        self._chess_king_market.set(settings.king_market_key)
+        self._chess_window_start.delete(0, "end")
+        self._chess_window_start.insert(0, settings.window_start)
+        self._chess_window_end.delete(0, "end")
+        self._chess_window_end.insert(0, settings.window_end)
+        self._chess_take_profit_offset.delete(0, "end")
+        self._chess_take_profit_offset.insert(0, decimal_to_entry_text(settings.take_profit_offset))
+        self._chess_stop_loss_offset.delete(0, "end")
+        self._chess_stop_loss_offset.insert(0, decimal_to_entry_text(settings.stop_loss_offset))
 
     def _refresh_timeframe_info(self) -> None:
         """Read-only summary of what this bot's current Market/Strategy
@@ -302,6 +376,8 @@ class BotSettingsTab(ttk.Frame):
             self._set_candle_streak_sizing_widgets(instance.strategy_settings)
         if isinstance(instance.strategy_settings, NastradamusSettings):
             self._set_nastradamus_window_widgets(instance.strategy_settings)
+        if isinstance(instance.strategy_settings, ChessSettings):
+            self._set_chess_widgets(instance.strategy_settings)
         self._status.clear()
 
     def _on_save(self) -> None:
@@ -337,10 +413,27 @@ class BotSettingsTab(ttk.Frame):
                 assert self._nastradamus_window_end is not None
                 kwargs["window_start"] = self._nastradamus_window_start.get().strip()
                 kwargs["window_end"] = self._nastradamus_window_end.get().strip()
+            if strategy_key == "chess":
+                assert self._chess_king_market is not None
+                assert self._chess_window_start is not None
+                assert self._chess_window_end is not None
+                assert self._chess_take_profit_offset is not None
+                assert self._chess_stop_loss_offset is not None
+                kwargs["king_market_key"] = self._chess_king_market.get()
+                kwargs["window_start"] = self._chess_window_start.get().strip()
+                kwargs["window_end"] = self._chess_window_end.get().strip()
+                kwargs["take_profit_offset"] = parse_optional_decimal(
+                    self._chess_take_profit_offset.get(), t("Take profit offset")
+                )
+                kwargs["stop_loss_offset"] = parse_optional_decimal(
+                    self._chess_stop_loss_offset.get(), t("Stop loss offset")
+                )
             if strategy_key == "polina":
                 settings = PolinaSettings(**kwargs)
             elif strategy_key == "nastradamus":
                 settings = NastradamusSettings(**kwargs)
+            elif strategy_key == "chess":
+                settings = ChessSettings(**kwargs)
             else:
                 settings = CandleStreakSettings(**kwargs)
             max_losses = parse_optional_int(self._max_losses.get(), t("Max consecutive losses"))

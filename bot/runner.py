@@ -19,6 +19,7 @@ from configs.market_config import get_market_config
 from configs.timeframe_config import get_timeframe_config
 from market.listeners import ListenerConfig
 from market.live_feeds import LiveFeed
+from market.market_book_hub import MarketBookHub
 from market.price_service import PriceService
 from market.state import LiveMarketState
 from strategies.base import BaseStrategy
@@ -77,6 +78,7 @@ async def run_bot_loop(
     evaluate_every_seconds: float,
     listener_config: ListenerConfig,
     price_service: PriceService,
+    market_book_hub: MarketBookHub | None = None,
     trade_history: TradeHistory,
     outcome_catalog: OutcomeCatalog,
     profile_runtimes: Mapping[str, ProfileRuntime],
@@ -306,6 +308,7 @@ async def run_bot_loop(
                 evaluate_every_seconds=evaluate_every_seconds,
                 listener_config=listener_config,
                 price_service=price_service,
+                market_book_hub=market_book_hub,
                 live_state=live_state,
                 outcome_catalog=outcome_catalog,
                 profile_runtimes=profile_runtimes,

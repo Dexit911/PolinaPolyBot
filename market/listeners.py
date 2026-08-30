@@ -20,6 +20,7 @@ from market.rtds import run_rtds_connection_loop
 from market.state import LiveMarketState
 
 if TYPE_CHECKING:
+    from market.market_book_hub import MarketBookHub
     from market.price_service import PriceService
 
 logger = logging.getLogger(__name__)
@@ -285,12 +286,45 @@ async def run_current_price_from_hub(
         await feed.unsubscribe()
 
 
+async def run_peer_market_book_from_hub(
+        state: LiveMarketState,
+        peer_market_key: str,
+        market_book_hub: "MarketBookHub",
+) -> None:
+    """Continuous peer-market book feed for one declared market_key,
+    sourced from the shared MarketBookHub instead of this session opening
+    its own poll loop -- see market/market_book_hub.py's module docstring
+    for why several sessions watching the same peer market_key used to mean
+    (or would otherwise mean) several redundant poll loops. Same
+    subscribe -> push-into-state -> unsubscribe-in-finally shape as
+    run_current_price_from_hub above.
+    """
+    feed = await market_book_hub.subscribe(peer_market_key)
+    try:
+        initial = feed.latest()
+        if initial is not None:
+            state.update_peer_book(initial)
+
+        def _on_tick(snapshot) -> None:
+            state.update_peer_book(snapshot)
+
+        feed.add_watcher(_on_tick)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            feed.remove_watcher(_on_tick)
+    finally:
+        await feed.unsubscribe()
+
+
 def start_market_listeners(
         state: LiveMarketState,
         config: MarketConfig,
         required_feeds: Iterable[LiveFeed],
         price_service: "PriceService",
         listener_config: ListenerConfig | None = None,
+        market_book_hub: "MarketBookHub | None" = None,
+        peer_market_keys: Iterable[str] = (),
 ) -> RunningListeners:
     listener_config = listener_config or ListenerConfig()
     required = frozenset(required_feeds)
@@ -319,5 +353,14 @@ def start_market_listeners(
                 name=f"{config.key} next-market book listener",
             )
         )
+
+    if LiveFeed.PEER_MARKET_BOOK in required and market_book_hub is not None:
+        for peer_market_key in peer_market_keys:
+            tasks.append(
+                asyncio.create_task(
+                    run_peer_market_book_from_hub(state, peer_market_key, market_book_hub),
+                    name=f"{config.key} peer-market book ({peer_market_key})",
+                )
+            )
 
     return RunningListeners(tasks=tasks)

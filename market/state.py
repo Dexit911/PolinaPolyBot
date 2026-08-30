@@ -1,11 +1,30 @@
 from dataclasses import dataclass, field
 from decimal import Decimal
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Optional
 import time
 
 from market.live_feeds import DEFAULT_LIVE_FEEDS, LiveFeed
 from strategies.types import Outcome
+
+
+@dataclass(frozen=True, slots=True)
+class PeerBookSnapshot:
+    """One peer market's live Up/Down best-ask prices, frozen for one
+    strategy evaluation -- see MarketSnapshot.peer_books below and
+    market/market_book_hub.py::MarketBookHub, which is what actually
+    produces these. Defined here (not in market_book_hub.py) so this
+    module doesn't have to import that one back -- market_book_hub.py
+    already imports market/listeners.py for ListenerConfig, and listeners.py
+    imports this module for LiveMarketState, so a state.py -> market_book_
+    hub.py import would be circular.
+    """
+
+    market_key: str
+    market_slug: str | None
+    up_price: Decimal | None
+    down_price: Decimal | None
+    timestamp_ms: int | None
 
 
 @dataclass(frozen=True)
@@ -53,6 +72,14 @@ class MarketSnapshot:
     next_down_token_id: Optional[str] = None
     next_up_best_bid: Optional[Decimal] = None
     next_down_best_bid: Optional[Decimal] = None
+
+    # Live Up/Down prices for other configured markets this strategy
+    # declared via BaseStrategy.peer_market_keys (see LiveFeed.
+    # PEER_MARKET_BOOK / strategies/chess.py), keyed by market_key. Sourced
+    # from market/market_book_hub.py::MarketBookHub via market/listeners.py::
+    # run_peer_market_book_from_hub. Empty for every strategy that doesn't
+    # declare any peer_market_keys.
+    peer_books: Mapping[str, PeerBookSnapshot] = field(default_factory=dict)
 
     @property
     def has_price_difference(self) -> bool:
@@ -107,6 +134,10 @@ class LiveMarketState:
     next_up_best_bid: Optional[Decimal] = None
     next_down_best_bid: Optional[Decimal] = None
     next_book_timestamp_ms: Optional[int] = None
+
+    # See MarketSnapshot.peer_books above -- updated by market/listeners.py::
+    # run_peer_market_book_from_hub, one entry per subscribed market_key.
+    peer_books: dict[str, PeerBookSnapshot] = field(default_factory=dict)
 
     def __str__(self) -> str:
         return (
@@ -163,7 +194,17 @@ class LiveMarketState:
         self.next_down_best_bid = down_best_bid
         self.next_book_timestamp_ms = timestamp_ms
 
-    def missing_live_feeds(self, required_feeds: Iterable[LiveFeed] = DEFAULT_LIVE_FEEDS) -> list[LiveFeed]:
+    def update_peer_book(self, snapshot: PeerBookSnapshot) -> None:
+        """Called by market/listeners.py::run_peer_market_book_from_hub for
+        every new tick from its subscribed MarketBookHub feed.
+        """
+        self.peer_books[snapshot.market_key] = snapshot
+
+    def missing_live_feeds(
+        self,
+        required_feeds: Iterable[LiveFeed] = DEFAULT_LIVE_FEEDS,
+        peer_market_keys: Iterable[str] = (),
+    ) -> list[LiveFeed]:
         """Return feeds that have never been reported by a listener yet.
 
         Note up_best_ask/down_best_ask are allowed to be None even once a
@@ -192,18 +233,30 @@ class LiveMarketState:
         if LiveFeed.NEXT_MARKET_BOOK in required and self.next_book_timestamp_ms is None:
             missing.append(LiveFeed.NEXT_MARKET_BOOK)
 
+        # Waiting on any declared peer market_key that hasn't reported a
+        # tick yet -- same "timestamp present = not missing" rule as every
+        # other feed above (a peer with a None up_price/down_price because
+        # its own order book has no asks right now is still real data, not
+        # a missing feed).
+        if LiveFeed.PEER_MARKET_BOOK in required:
+            for market_key in peer_market_keys:
+                if market_key not in self.peer_books:
+                    missing.append(LiveFeed.PEER_MARKET_BOOK)
+                    break
+
         return missing
 
     def create_snapshot(
         self,
         required_feeds: Iterable[LiveFeed] = DEFAULT_LIVE_FEEDS,
+        peer_market_keys: Iterable[str] = (),
     ) -> MarketSnapshot:
         """
         Create one frozen copy for strategy evaluation.
 
         Raises RuntimeError when required live data is missing.
         """
-        missing = self.missing_live_feeds(required_feeds)
+        missing = self.missing_live_feeds(required_feeds, peer_market_keys)
         if missing:
             labels = ", ".join(feed.value for feed in missing)
             raise RuntimeError(f"Live market data is not ready: {labels}")
@@ -228,6 +281,7 @@ class LiveMarketState:
             next_down_token_id=self.next_down_token_id,
             next_up_best_bid=self.next_up_best_bid,
             next_down_best_bid=self.next_down_best_bid,
+            peer_books=dict(self.peer_books),
         )
 
     def is_finished(self, current_unix: int) -> bool:

@@ -28,10 +28,11 @@ Callers (main.py) import the manifest themselves and pass it in.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from configs.market_config import MARKET_CONFIGS
 from strategies.candle_streak import CandleStreakSettings
+from strategies.chess import ChessSettings
 from strategies.nastradamus import NastradamusSettings
 from strategies.polina import PolinaSettings
 from strategies.registry import SETTINGS_TYPES, STRATEGY_FACTORIES
@@ -64,7 +65,7 @@ class BotInstance:
     market_key: str
     strategy_key: str
     max_consecutive_losses: int | None
-    strategy_settings: PolinaSettings | CandleStreakSettings | NastradamusSettings
+    strategy_settings: PolinaSettings | CandleStreakSettings | NastradamusSettings | ChessSettings
 
 
 def validate_instances(instances: Sequence[BotInstance]) -> None:
@@ -167,6 +168,7 @@ def default_instance_from_legacy_configs(
     used, never a mismatched leftover default.
     """
     from configs.candle_streak_config import DEFAULT_CANDLE_STREAK_SETTINGS
+    from configs.chess_config import DEFAULT_CHESS_SETTINGS
     from configs.market_config import DEFAULT_MARKET_KEY
     from configs.nastradamus_config import DEFAULT_NASTRADAMUS_SETTINGS
     from configs.polina_config import DEFAULT_POLINA_SETTINGS
@@ -177,6 +179,7 @@ def default_instance_from_legacy_configs(
         "polina": DEFAULT_POLINA_SETTINGS,
         "candle_streak": DEFAULT_CANDLE_STREAK_SETTINGS,
         "nastradamus": DEFAULT_NASTRADAMUS_SETTINGS,
+        "chess": DEFAULT_CHESS_SETTINGS,
     }
     resolved_strategy_key = strategy_key or DEFAULT_STRATEGY_KEY
 
@@ -187,4 +190,40 @@ def default_instance_from_legacy_configs(
         strategy_key=resolved_strategy_key,
         max_consecutive_losses=DEFAULT_RISK_SETTINGS.max_consecutive_losses,
         strategy_settings=settings_by_strategy_key[resolved_strategy_key],
+    )
+
+
+def chess_instances(
+    *,
+    king_market_key: str,
+    pawns: Sequence[str],
+    settings: ChessSettings,
+    bot_id_prefix: str = "chess",
+    max_consecutive_losses: int | None = None,
+) -> tuple[BotInstance, ...]:
+    """Config-authoring convenience: expand one king + a list of pawns into
+    one ordinary BotInstance per pawn, all sharing the same king_market_key
+    and the rest of `settings` -- see strategies/chess.py's module
+    docstring for why runtime stays N independent bots (each pawn keeps its
+    own session/window/settlement, exactly like any other strategy) rather
+    than one bot trading several markets. This is purely a way to configure
+    it once per king instead of hand-duplicating settings per pawn; a
+    future GUI form would present the same shape (pick king, check off
+    pawns) over this same helper.
+
+    `settings.king_market_key` is overridden to match `king_market_key`
+    for every pawn, so a caller can't accidentally pass a `settings` object
+    already pointing at a different king.
+    """
+    resolved_settings = replace(settings, king_market_key=king_market_key)
+    return tuple(
+        BotInstance(
+            bot_id=f"{bot_id_prefix}-{pawn}",
+            enabled=True,
+            market_key=pawn,
+            strategy_key="chess",
+            max_consecutive_losses=max_consecutive_losses,
+            strategy_settings=resolved_settings,
+        )
+        for pawn in pawns
     )

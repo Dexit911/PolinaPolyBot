@@ -23,7 +23,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from bot.diagnostics import record_post_entry_tick
-from bot.heartbeat import HeartbeatStatus, run_heartbeat_once, strategy_live_feeds
+from bot.heartbeat import (
+    HeartbeatStatus,
+    run_heartbeat_once,
+    strategy_live_feeds,
+    strategy_peer_market_keys,
+)
 from bot.logging_setup import log_trade_event
 from bot.session.execute_signal import execute_trade_signal
 from bot.session.formatting import format_heartbeat_result
@@ -56,6 +61,7 @@ from trading.settings import TradingSettings
 from trading.trade_history import TradeHistory
 
 if TYPE_CHECKING:
+    from market.market_book_hub import MarketBookHub
     from market.price_service import PriceService
 
 
@@ -66,6 +72,7 @@ async def run_market_session(
     evaluate_every_seconds: float,
     listener_config: ListenerConfig,
     price_service: "PriceService",
+    market_book_hub: "MarketBookHub | None" = None,
     live_state: LiveMarketState,
     outcome_catalog: OutcomeCatalog,
     profile_runtimes: Mapping[str, ProfileRuntime],
@@ -181,6 +188,8 @@ async def run_market_session(
         required_feeds,
         price_service,
         listener_config,
+        market_book_hub=market_book_hub,
+        peer_market_keys=strategy_peer_market_keys(strategy),
     )
 
     # Resting (GTC) order lifecycle -- see trading/orders/ and bot/

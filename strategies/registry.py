@@ -25,11 +25,13 @@ from pathlib import Path
 from typing import Any
 
 from configs.candle_streak_config import DEFAULT_CANDLE_STREAK_SETTINGS
+from configs.chess_config import DEFAULT_CHESS_SETTINGS
 from configs.nastradamus_config import DEFAULT_NASTRADAMUS_SETTINGS
 from configs.polina_config import DEFAULT_POLINA_SETTINGS
 from configs.portfolio_bank_config import DEFAULT_PORTFOLIO_BANK_SETTINGS
 from strategies.base import BaseStrategy
 from strategies.candle_streak import CandleStreakSettings, CandleStreakStrategy
+from strategies.chess import ChessSettings, ChessStrategy
 from strategies.nastradamus import NastradamusSettings, NastradamusStrategy
 from strategies.polina import PolinaSettings, PolinaStrategy
 from trading.funds import PortfolioBank
@@ -49,6 +51,7 @@ STRATEGY_FACTORIES: dict[str, Callable[[], BaseStrategy]] = {
         bank=PortfolioBank(DEFAULT_PORTFOLIO_BANK_SETTINGS.starting_balance_usd),
     ),
     "nastradamus": lambda: NastradamusStrategy(settings=DEFAULT_NASTRADAMUS_SETTINGS),
+    "chess": lambda: ChessStrategy(settings=DEFAULT_CHESS_SETTINGS),
 }
 
 # Same keys as STRATEGY_FACTORIES, but the class itself rather than an
@@ -60,6 +63,7 @@ STRATEGY_CLASSES: dict[str, type[BaseStrategy]] = {
     "polina": PolinaStrategy,
     "candle_streak": CandleStreakStrategy,
     "nastradamus": NastradamusStrategy,
+    "chess": ChessStrategy,
 }
 
 # The settings type each strategy_key expects -- trading/instances.py
@@ -70,12 +74,14 @@ SETTINGS_TYPES: dict[str, type] = {
     "polina": PolinaSettings,
     "candle_streak": CandleStreakSettings,
     "nastradamus": NastradamusSettings,
+    "chess": ChessSettings,
 }
 
 _DEFAULT_SETTINGS: dict[str, Any] = {
     "polina": DEFAULT_POLINA_SETTINGS,
     "candle_streak": DEFAULT_CANDLE_STREAK_SETTINGS,
     "nastradamus": DEFAULT_NASTRADAMUS_SETTINGS,
+    "chess": DEFAULT_CHESS_SETTINGS,
 }
 
 

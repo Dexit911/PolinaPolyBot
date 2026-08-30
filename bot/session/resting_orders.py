@@ -28,8 +28,10 @@ def gather_open_handles(session_state: SessionState) -> list[RestingOrderHandle]
     """
     handles = list(session_state.pending_orders.values())
     for bracket_handles in session_state.open_brackets.values():
-        handles.append(bracket_handles.take_profit)
-        handles.append(bracket_handles.stop_loss)
+        if bracket_handles.take_profit is not None:
+            handles.append(bracket_handles.take_profit)
+        if bracket_handles.stop_loss is not None:
+            handles.append(bracket_handles.stop_loss)
     return handles
 
 

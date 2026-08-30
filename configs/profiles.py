@@ -36,7 +36,7 @@ PROFILES: tuple[Profile, ...] = (
     Profile(
         profile_id="0x3f0b8bda9194eb91f1a7d4b04fbcf8ccb0b44c58",
         display_name="Alexander",
-        enabled=True,
+        enabled=False,
         signature_type=1,
         max_trade_usd=Decimal("10"),
         risk_settings=RiskSettings(

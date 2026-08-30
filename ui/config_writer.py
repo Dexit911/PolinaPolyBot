@@ -14,6 +14,7 @@ from pathlib import Path
 
 from notifications.config import TelegramSettings
 from strategies.candle_streak import CandleStreakSettings
+from strategies.chess import ChessSettings
 from strategies.nastradamus import NastradamusSettings
 from strategies.polina import PolinaSettings
 from trading.funds import PortfolioBankSettings
@@ -249,8 +250,32 @@ def _render_nastradamus_settings(
     return "\n".join(lines)
 
 
+def _render_chess_settings(
+    settings: ChessSettings, *, inner_indent: str, closing_indent: str
+) -> str:
+    lines = ["ChessSettings("]
+    lines.append(f"{inner_indent}king_market_key={render_literal(settings.king_market_key)},")
+    lines.append(f"{inner_indent}window_start={render_literal(settings.window_start)},")
+    lines.append(f"{inner_indent}window_end={render_literal(settings.window_end)},")
+    lines.append(f"{inner_indent}x={render_literal(settings.x)},")
+    lines.append(f"{inner_indent}diff={render_literal(settings.diff)},")
+    lines.append(
+        f"{inner_indent}take_profit_offset={render_literal(settings.take_profit_offset)},"
+    )
+    lines.append(
+        f"{inner_indent}stop_loss_offset={render_literal(settings.stop_loss_offset)},"
+    )
+    lines.append(f"{inner_indent}amount_usd={render_literal(settings.amount_usd)},")
+    lines.append(
+        f"{inner_indent}max_entries_per_session="
+        f"{render_literal(settings.max_entries_per_session)},"
+    )
+    lines.append(f"{closing_indent}),")
+    return "\n".join(lines)
+
+
 def _render_strategy_settings(
-    settings: PolinaSettings | CandleStreakSettings | NastradamusSettings,
+    settings: PolinaSettings | CandleStreakSettings | NastradamusSettings | ChessSettings,
     *,
     inner_indent: str,
     closing_indent: str,
@@ -270,6 +295,10 @@ def _render_strategy_settings(
         )
     if isinstance(settings, NastradamusSettings):
         return _render_nastradamus_settings(
+            settings, inner_indent=inner_indent, closing_indent=closing_indent
+        )
+    if isinstance(settings, ChessSettings):
+        return _render_chess_settings(
             settings, inner_indent=inner_indent, closing_indent=closing_indent
         )
     raise TypeError(f"render_instances_config: no renderer for {type(settings)!r}")
@@ -328,6 +357,7 @@ from datetime import time
 from decimal import Decimal
 
 from strategies.candle_streak import CandleStreakSettings
+from strategies.chess import ChessSettings
 from strategies.nastradamus import NastradamusSettings
 from strategies.polina import PolinaSettings
 from strategies.types import BetSizingMode
